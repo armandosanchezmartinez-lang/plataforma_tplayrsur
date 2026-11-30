@@ -211,7 +211,7 @@ function cbduParse(string $archivo): array {
             if (($u !== null && $u < 0) || ($c !== null && $c < 0)) {
                 throw new InvalidArgumentException('Usuarios/Casas Pasadas no pueden ser negativos.');
             }
-            if ($p !== null && ($p < 0 || $p > 1)) throw new InvalidArgumentException('Penetracion fuera de 0-1.');
+            /*if ($p !== null && ($p < 0 || $p > 1)) throw new InvalidArgumentException('Penetracion fuera de 0-1.');*/
             if ($a !== null && $a < 0) throw new InvalidArgumentException('Antiguedad negativa.');
             $clave = implode('|', [$anio, $periodo, $numeroPeriodo, $distrito, cbduNorm($hijo)]);
             if (isset($claves[$clave])) {
