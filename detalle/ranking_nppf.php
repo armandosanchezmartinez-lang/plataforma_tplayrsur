@@ -1,6 +1,6 @@
 <?php
 /**
- * TotalXpedient / TalIA - Ranking NPPF v1.2.17 (2026-11-27)
+ * TotalXpedient / TalIA - Ranking NPPF v1.2.18 (2026-12-01)
  * Ruta prevista: /plataforma/detalle/ranking_nppf.php
  * Dependencias: /plataforma/conexion.php, /plataforma/includes/motor_hc.php,
  *               /plataforma/includes/sidebar.php, /plataforma/assets/css/xpedient-v2.css
@@ -12,16 +12,16 @@
  *   Ej.: semana 47, 16-22 NOV -> M1 16-22 OCT, M2 16-22 SEP, M3 16-22 AGO.
  * - M2/M3/M4 = primera factura AUN pendiente de esas cosechas, NO impago de
  *   segunda/tercera factura ni mediciones históricas al cierre de esos meses.
- * - Corte operativo M1 de la ESCALERA: mismo día de FECHA_ACTIVACION en
- *   el mes siguiente (sin los 5 días de precio de lista). Si fecha de
- *   evaluación >= corte mensual, M1; de lo contrario, PREVENTIVO M1.
- *   Semana 47 al 20-NOV: 16-20 OCT -> M1, 21-22 OCT -> PREVENTIVO.
- * - Fecha fin de precio de lista: regla ordinaria corte mensual + 5 dias;
- *   CICLO 28 (fecha de instalacion dia >= 28): dia 03 del SEGUNDO mes
- *   posterior a la instalacion (ej. 28/29/30-oct -> 03-dic).
- *   Se conserva separadamente en detalle; NO cambia la clasificacion M1.
- * - NOTA: es un criterio operativo de la escalera distinto del NPPF
- *   vencido por precio de lista; NO confundir ambos indicadores.
+ * - Corte operativo M1 de la ESCALERA: regla general = mismo día de
+ *   FECHA_ACTIVACION en el mes siguiente (sin los 5 días de precio de lista).
+ *   EXCEPCIÓN CICLO 28: instalaciones del 28 al último día del mes inician
+ *   M1 el día 03 del SEGUNDO mes posterior (fin de precio de lista).
+ *   Si evaluación >= corte aplicable: M1; si es anterior: PREVENTIVO M1.
+ *   Ej.: 28/29/30/31-oct-2026 -> Preventivo hasta 02-dic, M1 desde 03-dic.
+ * - Fecha fin de precio de lista se calcula por separado: ciclo ordinario
+ *   aniversario mensual + 5 días; CICLO 28 día 03 del segundo mes posterior.
+ * - Esta excepción de Ciclo 28 sólo afecta su fecha de cambio M1/Preventivo;
+ *   el resto conserva la regla operativa histórica del corte mensual.
  * - Todas las cosechas se observan contra el mismo ÚLTIMO snapshot NPPF OK;
  *   la clasificación M1/preventivo se calcula al día de consulta.
  * - TIPO='REVERSO' SIEMPRE cuenta como NPPF, con insignia en detalle.
@@ -80,9 +80,10 @@
  *   y los bloqueos de cartera masiva / CSV.
  * - v1.2.16: por defecto, al entrar sin parametro periodo, cargar vista MENSUAL.
  *   Los botones Semanal/Mensual conservan la seleccion explicita.
- * - v1.2.17: Ciclo 28 inclusivo desde el dia 28 de instalacion: fin de
- *   precio de lista el dia 03 del segundo mes siguiente. El resto conserva
- *   el corte mensual + 5 dias; M1/Preventivo y HC no se modifican.
+ * - v1.2.17: Ciclo 28 en fecha fin de precio de lista.
+ * - v1.2.18: Ciclo 28 también modifica el corte OPERATIVO M1/Preventivo:
+ *   desde el 03 del segundo mes posterior se clasifica M1 (antes Preventivo).
+ *   Resto de instalaciones, atribución HC, denominadores y Motor sin cambios.
  * - No modifica Motor HC, tablas NPPF ni fuente oficial del indicador mensual.
  */
 declare(strict_types=1);
@@ -146,7 +147,7 @@ function np_account($value): string {
  *  Ciclo 28: toda instalacion desde el dia 28 (inclusive) termina
  *  el dia 03 del segundo mes siguiente; ej. 2026-10-28/29/30 -> 2026-12-03.
  *  Resto: aniversario de instalacion el mes siguiente + 5 dias.
- *  Esta fecha NO determina la clasificacion operativa M1 / Preventivo.
+ *  En Ciclo 28 también determina el momento de cambio de Preventivo a M1.
  */
 function np_invoice_due(string $activation): string {
     $d=np_date($activation);
@@ -157,12 +158,17 @@ function np_invoice_due(string $activation): string {
     $day=min((int)$d->format('j'),(int)$next->format('t'));
     return $next->setDate((int)$next->format('Y'),(int)$next->format('m'),$day)->modify('+5 days')->format('Y-m-d');
 }
-/** Día de corte de primera factura: aniversario mensual de instalación.
- *  El día de corte determina M1/PREVENTIVO en la escalera, no el plazo extra.
- *  Ej.: 2026-10-20 -> 2026-11-20; 2026-10-21 -> 2026-11-21.
+/** Fecha de inicio M1 (la cuenta deja de ser PREVENTIVO).
+ *  Regla general operativa histórica: aniversario mensual de instalación.
+ *  Excepción Ciclo 28: se respeta su fin especial de precio de lista,
+ *  03 del segundo mes posterior a la instalación. No extender +5 días
+ *  ni cambiar el corte general de los ciclos 1-27.
  */
 function np_m1_cutoff(string $activation): string {
     $d=np_date($activation);
+    if ((int)$d->format('j') >= 28) {
+        return np_invoice_due($activation);
+    }
     $next=$d->modify('first day of next month');
     $day=min((int)$d->format('j'),(int)$next->format('t'));
     return $next->setDate((int)$next->format('Y'),(int)$next->format('m'),$day)->format('Y-m-d');
@@ -1161,7 +1167,7 @@ if(!$errors){
         $monthlyCut=np_m1_cutoff($date);
         $priceListEnd=np_invoice_due($date);
         $r['_monthly_cut']=$monthlyCut;
-        $r['_due']=$priceListEnd; // Fin precio de lista; NO se usa para clasificar escalera.
+        $r['_due']=$priceListEnd; // Fin de precio lista; Ciclo 28 también define su corte M1.
         $r['_cohort']=$cohort;
         $r['_class']=($cohort==='m1' && $eval<$monthlyCut)?'PREVENTIVO M1':strtoupper($cohort);
         $r['_reverso']=strtoupper(trim((string)$r['tipo']))==='REVERSO';
@@ -1501,7 +1507,7 @@ body.page-ranking .table-wrap:has(>#nppfTable){
  <div class="page-title">
   <h1>Ranking NPPF <span class="week-pill"><?=np_h($periodTitle)?></span></h1>
   <p>Escalera de cosechas M4 / M3 / M2 / M1 · <?=np_h($subtitleRange)?> · <?=np_h($roleNames[$rol]??$rol)?></p>
-  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación evaluada al <strong><?=np_h($eval)?></strong> · M1 de escalera desde el corte mensual · <strong>v1.2.17</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
+  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación evaluada al <strong><?=np_h($eval)?></strong> · M1 desde corte operativo (Ciclo 28: día 03) · <strong>v1.2.18</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
  </div>
  <div class="week-nav">
   <a class="week-btn <?=$periodo==='semanal'?'week-current':''?>" href="<?=np_h(np_q(['periodo'=>'semanal','view'=>'lideres','lider_id'=>null,'coach_pos'=>null,'folio'=>null]))?>">Semanal</a>
