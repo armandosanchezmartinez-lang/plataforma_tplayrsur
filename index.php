@@ -5118,8 +5118,11 @@ if ($tx_geo_sum_count > 0) {
     ];
     $tx_geo_zoom = ($rol_consulta === 'admin' || $rol === 'director_regional') ? 7 : 10;
 }
-// NPPF 360 (solo lectura): lógica separada para proteger el INDEX existente.
+// NPPF 360 (solo lectura): motor único de reglas canónicas y métricas.
+// Index ejecuta modo completo; Ranking utiliza su modo SOLO_REGLAS.
+// Este bloque no modifica ni limita las fechas de los demás indicadores.
 require_once __DIR__.'/includes/motor_nppf.php';
+$tx_nppf_version_reglas = NppfReglasCanonicas::VERSION;
 ?>
 <!DOCTYPE html>
 <html lang="es">
@@ -7120,7 +7123,7 @@ if (!function_exists('tx360_render_packages_comparison')) {
     <section class="tx360-section" aria-label="Calidad de venta NPPF">
         <div class="tx360-heading"><div><strong>Calidad de venta · NPPF</strong>
             <span><?= htmlspecialchars((string)$tx360['universe'],ENT_QUOTES,'UTF-8') ?></span></div>
-            <small>Fuente NPPF: <?= htmlspecialchars((string)($tx360['cut']??'Sin corte'),ENT_QUOTES,'UTF-8') ?> · Evaluación: <?= htmlspecialchars((string)$tx360['eval'],ENT_QUOTES,'UTF-8') ?></small>
+            <small>Fuente NPPF: <?= htmlspecialchars((string)($tx360['cut']??'Sin corte'),ENT_QUOTES,'UTF-8') ?> · Evaluación: <?= htmlspecialchars((string)$tx360['eval'],ENT_QUOTES,'UTF-8') ?> · Referencia: <?= htmlspecialchars((string)($tx360['ref_start']??'N/D'),ENT_QUOTES,'UTF-8') ?> · Reglas v<?= htmlspecialchars($tx_nppf_version_reglas,ENT_QUOTES,'UTF-8') ?></small>
         </div>
         <div class="tx360-global-filter" role="group" aria-label="Cosechas para todas las tarjetas NPPF">
             <span class="tx360-filter-title">Cosechas:</span>
@@ -7168,7 +7171,7 @@ if (!function_exists('tx360_render_packages_comparison')) {
     <section class="tx360-section" aria-label="Calidad de venta NPPF">
         <div class="tx360-heading"><div><strong>Calidad de venta · NPPF</strong>
             <span><?= htmlspecialchars((string)$tx360['universe'],ENT_QUOTES,'UTF-8') ?></span></div>
-            <small>Fuente NPPF: <?= htmlspecialchars((string)($tx360['cut']??'Sin corte'),ENT_QUOTES,'UTF-8') ?> · Evaluación: <?= htmlspecialchars((string)$tx360['eval'],ENT_QUOTES,'UTF-8') ?></small>
+            <small>Fuente NPPF: <?= htmlspecialchars((string)($tx360['cut']??'Sin corte'),ENT_QUOTES,'UTF-8') ?> · Evaluación: <?= htmlspecialchars((string)$tx360['eval'],ENT_QUOTES,'UTF-8') ?> · Referencia: <?= htmlspecialchars((string)($tx360['ref_start']??'N/D'),ENT_QUOTES,'UTF-8') ?> · Reglas v<?= htmlspecialchars($tx_nppf_version_reglas,ENT_QUOTES,'UTF-8') ?></small>
         </div>
         <div class="tx360-global-filter" role="group" aria-label="Cosechas para todas las tarjetas NPPF">
             <span class="tx360-filter-title">Cosechas:</span>
