@@ -1,8 +1,9 @@
 <?php
 /**
- * TotalXpedient / TalIA - Ranking NPPF v1.2.18 (2026-12-01)
+ * TotalXpedient / TalIA - Ranking NPPF v1.2.21 (2026-12-01)
  * Ruta prevista: /plataforma/detalle/ranking_nppf.php
  * Dependencias: /plataforma/conexion.php, /plataforma/includes/motor_hc.php,
+ *               /plataforma/includes/motor_nppf.php,
  *               /plataforma/includes/sidebar.php, /plataforma/assets/css/xpedient-v2.css
  * Lectura pura. No modifica las seis tablas NPPF ni el Motor HC.
  *
@@ -12,18 +13,17 @@
  *   Ej.: semana 47, 16-22 NOV -> M1 16-22 OCT, M2 16-22 SEP, M3 16-22 AGO.
  * - M2/M3/M4 = primera factura AUN pendiente de esas cosechas, NO impago de
  *   segunda/tercera factura ni mediciones históricas al cierre de esos meses.
- * - Corte operativo M1 de la ESCALERA: regla general = mismo día de
- *   FECHA_ACTIVACION en el mes siguiente (sin los 5 días de precio de lista).
- *   EXCEPCIÓN CICLO 28: instalaciones del 28 al último día del mes inician
- *   M1 el día 03 del SEGUNDO mes posterior (fin de precio de lista).
- *   Si evaluación >= corte aplicable: M1; si es anterior: PREVENTIVO M1.
- *   Ej.: 28/29/30/31-oct-2026 -> Preventivo hasta 02-dic, M1 desde 03-dic.
- * - Fecha fin de precio de lista se calcula por separado: ciclo ordinario
- *   aniversario mensual + 5 días; CICLO 28 día 03 del segundo mes posterior.
- * - Esta excepción de Ciclo 28 sólo afecta su fecha de cambio M1/Preventivo;
- *   el resto conserva la regla operativa histórica del corte mensual.
+ * - Corte operativo M1: Ciclo 01 (instalación día 01) = último día del mes
+ *   de instalación; ordinarios 02–27 = aniversario mensual; Ciclo 28
+ *   (instalación día 28-fin de mes) = día 28 del mes siguiente.
+ * - Fin precio lista: Ciclo 01 = día 05 del mes siguiente; ordinarios
+ *   = corte mensual + 5 días; Ciclo 28 = día 03 del segundo mes siguiente.
+ * - Preventivo M1 mientras evaluación < corte M1; en corte M1 pasa a NPPF.
+ *   Ej.: 28/29/30/31-oct-2026 -> corte 28-nov, fin precio 03-dic.
  * - Todas las cosechas se observan contra el mismo ÚLTIMO snapshot NPPF OK;
- *   la clasificación M1/preventivo se calcula al día de consulta.
+ *   fecha de evaluación operativa = AYER, zona America/Merida.
+ * - Corte, precio de lista, clasificación, fecha operativa y desplazamiento
+ *   mensual son calculados por includes/motor_nppf.php (fuente única).
  * - TIPO='REVERSO' SIEMPRE cuenta como NPPF, con insignia en detalle.
  * - Denominador de cada porcentaje = instalaciones certificadas por Motor HC
  *   de esa MISMA cosecha. Cuentas sin certificación quedan en auditoría.
@@ -81,9 +81,10 @@
  * - v1.2.16: por defecto, al entrar sin parametro periodo, cargar vista MENSUAL.
  *   Los botones Semanal/Mensual conservan la seleccion explicita.
  * - v1.2.17: Ciclo 28 en fecha fin de precio de lista.
- * - v1.2.18: Ciclo 28 también modifica el corte OPERATIVO M1/Preventivo:
- *   desde el 03 del segundo mes posterior se clasifica M1 (antes Preventivo).
- *   Resto de instalaciones, atribución HC, denominadores y Motor sin cambios.
+ * - v1.2.18: referencia histórica del corte Ciclo 28 (sustituida).
+ * - v1.2.21: reglas canónicas residen exclusivamente en motor_nppf.php;
+ *   carga de solo reglas, sin ejecutar el Index. Ciclo 01 / 28, apertura a
+ *   día vencido y denominadores / jerarquía HC sin modificaciones.
  * - No modifica Motor HC, tablas NPPF ni fuente oficial del indicador mensual.
  */
 declare(strict_types=1);
@@ -105,6 +106,10 @@ if ((string)($_GET['view']??'')==='cartera_operativa' || array_key_exists('op_cs
 }
 require_once __DIR__.'/../conexion.php';
 require_once __DIR__.'/../includes/motor_hc.php';
+// Motor NPPF canónico: cargar solamente reglas, sin ejecutar tarjetas del Index.
+// El flag se define exclusivamente desde este controlador del Ranking.
+if (!defined('TX_NPPF_SOLO_REGLAS')) define('TX_NPPF_SOLO_REGLAS', true);
+require_once __DIR__.'/../includes/motor_nppf.php';
 if (!isset($conexion) || !($conexion instanceof mysqli)) { http_response_code(500); exit('Conexión MySQL no disponible.'); }
 mysqli_set_charset($conexion, 'utf8mb4');
 
@@ -118,7 +123,7 @@ function np_days_from_cut(string $cut, string $eval): int {
     return (int)np_date($cut)->diff(np_date($eval))->format('%r%a');
 }
 function np_pct(?float $v): string { return $v===null ? '—' : number_format($v, 1, '.', ',').'%'; }
-function np_rate(int $num, int $den): ?float { return $den > 0 ? 100.0*$num/$den : null; }
+function np_rate(int $num, int $den): ?float { return NppfReglasCanonicas::tasa($num,$den); }
 /** Tasa NPPF consolidada de cuatro cosechas. Preventivo M1 excluido. */
 function np_consolidated_rate(array $m): ?float {
     $ins = 0;
@@ -143,35 +148,12 @@ function np_account($value): string {
     $digits=preg_replace('/\D/u','',(string)$value)??'';
     return $digits==='' ? '' : (ltrim($digits,'0') ?: '0');
 }
-/** Fin de precio de lista para la primera factura.
- *  Ciclo 28: toda instalacion desde el dia 28 (inclusive) termina
- *  el dia 03 del segundo mes siguiente; ej. 2026-10-28/29/30 -> 2026-12-03.
- *  Resto: aniversario de instalacion el mes siguiente + 5 dias.
- *  En Ciclo 28 también determina el momento de cambio de Preventivo a M1.
- */
+/** Adaptadores locales de la biblioteca canónica: nunca calcular fechas aquí. */
 function np_invoice_due(string $activation): string {
-    $d=np_date($activation);
-    $next=$d->modify('first day of next month');
-    if ((int)$d->format('j') >= 28) {
-        return $next->modify('first day of next month')->format('Y-m-03');
-    }
-    $day=min((int)$d->format('j'),(int)$next->format('t'));
-    return $next->setDate((int)$next->format('Y'),(int)$next->format('m'),$day)->modify('+5 days')->format('Y-m-d');
+    return NppfReglasCanonicas::finPrecioLista($activation);
 }
-/** Fecha de inicio M1 (la cuenta deja de ser PREVENTIVO).
- *  Regla general operativa histórica: aniversario mensual de instalación.
- *  Excepción Ciclo 28: se respeta su fin especial de precio de lista,
- *  03 del segundo mes posterior a la instalación. No extender +5 días
- *  ni cambiar el corte general de los ciclos 1-27.
- */
 function np_m1_cutoff(string $activation): string {
-    $d=np_date($activation);
-    if ((int)$d->format('j') >= 28) {
-        return np_invoice_due($activation);
-    }
-    $next=$d->modify('first day of next month');
-    $day=min((int)$d->format('j'),(int)$next->format('t'));
-    return $next->setDate((int)$next->format('Y'),(int)$next->format('m'),$day)->format('Y-m-d');
+    return NppfReglasCanonicas::corteM1($activation);
 }
 function np_antiguedad(?string $date, string $end): ?int {
     if (!$date || !np_date_valid($date) || $date > $end) return null;
@@ -576,15 +558,9 @@ function np_total(array $rows): array {
     foreach($rows as $r) foreach($t as $k=>$_) $t[$k]+=(int)($r[$k]??0);
     return $t;
 }
-/** Resta meses conservando el día de mes, ajustando 29/30/31 sin overflow. */
+/** Coherencia de cosechas entre Ranking e Index: fuente de verdad única. */
 function np_shift_months(string $date, int $monthsBack): string {
-    $d=np_date($date);
-    $monthIndex=(int)$d->format('Y')*12+(int)$d->format('n')-1-$monthsBack;
-    $y=intdiv($monthIndex,12);
-    $m=($monthIndex%12)+1;
-    $first=np_date(sprintf('%04d-%02d-01',$y,$m));
-    $day=min((int)$d->format('j'),(int)$first->format('t'));
-    return $first->setDate($y,$m,$day)->format('Y-m-d');
+    return NppfReglasCanonicas::desplazarMeses($date, $monthsBack);
 }
 function np_cohort_label(array $dateKeys): string {
     if(!$dateKeys)return 'Sin fechas';
@@ -986,10 +962,10 @@ if (!$load) $errors[]='No se pudo consultar nppf_cargas: '.mysqli_error($conexio
 else $snapshot=mysqli_fetch_assoc($load)?:null;
 if (!$snapshot) $errors[]='No existe un corte NPPF publicado (estado OK).';
 $corte=(string)($snapshot['fecha_corte']??$now);
-$eval=$now; // La clasificación operativa se mueve cada día; archivo pendiente no se reescribe.
-$fechaMax=max($now,$corte);
-// El default abre el período actual; se evita navegar a semanas posteriores a la actual.
-$today=np_date($fechaMax);
+$eval=NppfReglasCanonicas::fechaOperativa(); // Corte operativo = ayer, no fecha del archivo ni hoy.
+// Por defecto abrir la semana/mes de AYER; fecha de archivo NPPF es fuente, no calendario.
+// $now continúa representando HOY para la fotografía HC del responsable vigente.
+$today=np_date($eval);
 $weekDefault=$today->modify('monday this week');
 $year=(int)($_GET['anio']??$today->format('o'));
 $week=(int)($_GET['semana']??$today->format('W'));
@@ -1012,11 +988,17 @@ if($periodo==='semanal' && isset($_GET['dias_semana'])) {
     $test=array_values(array_filter($test,static fn($d)=>$d>=1&&$d<=7));
     if($test) {sort($test);$days=$test;}
 }
+// No generar cosechas de días futuros de la semana aún no transcurridos.
+$weekAllowedDays=$weekCurrent==$weekDefault ? range(1,(int)$today->format('N')) : range(1,7);
+if($periodo==='semanal') {
+    $days=array_values(array_intersect($days,$weekAllowedDays));
+    if(!$days)$days=$weekAllowedDays;
+}
 $rangeMode=(string)($_GET['rango_mode']??'completo');
 if(!in_array($rangeMode,['completo','custom'],true))$rangeMode='completo';
 if($periodo==='semanal'){
     $actualStart=$weekCurrent->format('Y-m-d');
-    $actualEnd=$weekCurrent->modify('+6 days')->format('Y-m-d');
+    $actualEnd=min($weekCurrent->modify('+6 days')->format('Y-m-d'),$eval);
     $baseStart=$prevWeek->format('Y-m-d');
     $baseEnd=$prevWeek->modify('+6 days')->format('Y-m-d');
     $labelActual='SEM'.(int)$weekCurrent->format('W');
@@ -1164,12 +1146,13 @@ if(!$errors){
         if(isset($seenRaw[$rawId])){$audit[$cohort][$rawId]='DUPLICADA EN NPPF';continue;}
         $seenRaw[$rawId]=true;
         if(isset($raw[$cohort][$key])){$audit[$cohort][$key]='DUPLICADO POR CUENTA';continue;}
-        $monthlyCut=np_m1_cutoff($date);
-        $priceListEnd=np_invoice_due($date);
+        $facturacion=NppfReglasCanonicas::primeraFactura($date);
+        $monthlyCut=$facturacion['corte_m1'];
+        $priceListEnd=$facturacion['fin_precio_lista'];
         $r['_monthly_cut']=$monthlyCut;
-        $r['_due']=$priceListEnd; // Fin de precio lista; Ciclo 28 también define su corte M1.
+        $r['_due']=$priceListEnd; // Hito distinto de corte mensual M1.
         $r['_cohort']=$cohort;
-        $r['_class']=($cohort==='m1' && $eval<$monthlyCut)?'PREVENTIVO M1':strtoupper($cohort);
+        $r['_class']=NppfReglasCanonicas::clasificar($date,$eval,$cohort);
         $r['_reverso']=strtoupper(trim((string)$r['tipo']))==='REVERSO';
         $r['_atraso_corte']=np_days_from_cut($monthlyCut,$eval);
         $raw[$cohort][$key]=$r;
@@ -1507,7 +1490,7 @@ body.page-ranking .table-wrap:has(>#nppfTable){
  <div class="page-title">
   <h1>Ranking NPPF <span class="week-pill"><?=np_h($periodTitle)?></span></h1>
   <p>Escalera de cosechas M4 / M3 / M2 / M1 · <?=np_h($subtitleRange)?> · <?=np_h($roleNames[$rol]??$rol)?></p>
-  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación evaluada al <strong><?=np_h($eval)?></strong> · M1 desde corte operativo (Ciclo 28: día 03) · <strong>v1.2.18</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
+  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación evaluada al <strong><?=np_h($eval)?></strong> · M1 desde corte mensual (Ciclo 01: fin de mes · Ciclo 28: día 28) · <strong>v1.2.21</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
  </div>
  <div class="week-nav">
   <a class="week-btn <?=$periodo==='semanal'?'week-current':''?>" href="<?=np_h(np_q(['periodo'=>'semanal','view'=>'lideres','lider_id'=>null,'coach_pos'=>null,'folio'=>null]))?>">Semanal</a>
@@ -1525,7 +1508,7 @@ body.page-ranking .table-wrap:has(>#nppfTable){
        <div class="range-panel-title">Selecciona días de referencia · Semana <?=$week?></div>
        <div class="calendar-grid-real weekday-grid-real" id="daysGrid">
         <?php foreach($diasLabels as $d=>$s):?><div class="calendar-weekday"><?=np_h($s)?></div><?php endforeach;?>
-        <?php foreach($diasLabels as $d=>$s):?><button type="button" class="calendar-day weekday-day <?=in_array($d,$days,true)?'selected-start selected-end':''?>" data-day="<?=$d?>"><?=np_h($s)?></button><?php endforeach;?>
+        <?php foreach($diasLabels as $d=>$s):?><button type="button" class="calendar-day weekday-day <?=in_array($d,$days,true)?'selected-start selected-end':''?>" data-day="<?=$d?>" <?=in_array($d,$weekAllowedDays,true)?'':'disabled'?>><?=np_h($s)?></button><?php endforeach;?>
        </div><div class="range-actions"><button type="button" id="fullWeek" class="quick-week">Semana completa disponible</button><button type="submit">Aplicar</button></div>
      </form>
     </div>
@@ -1686,7 +1669,7 @@ body.page-ranking .table-wrap:has(>#nppfTable){
 </tbody></table></div></section>
 <?php else: ?>
 <section class="table-card"><div class="table-head"><strong>Detalle por cuenta · <?=np_h($vendors[np_team_key($liderId,$coachId,$vendorId)]['nombre']??'VENDEDOR')?></strong><span>Cuentas pendientes M4, M3, M2, M1 y M1 Preventivo · REVERSO incluido</span></div>
-<div class="table-wrap"><table class="nppf-table nppf-detail-table"><thead><tr><th>Cuenta</th><th>Cosecha</th><th>Instalación</th><th>Corte mensual M1</th><th title="Ciclo 28: instaladas desde el día 28, fin de precio de lista el 03 del segundo mes siguiente; resto, aniversario mensual + 5 días">Fin precio lista</th><th>Clasificación</th><th>TIPO</th><th>Atraso vs corte (días)</th><th>Distrito</th><th>Canal</th><th>Plan</th><th class="num">Factura</th></tr></thead><tbody>
+<div class="table-wrap"><table class="nppf-table nppf-detail-table"><thead><tr><th>Cuenta</th><th>Cosecha</th><th>Instalación</th><th>Corte mensual M1</th><th title="Ciclo 01: fin precio de lista el 05 del mes siguiente; Ciclo 28: día 03 del segundo mes siguiente; ordinario: corte mensual + 5 días">Fin precio lista</th><th>Clasificación</th><th>TIPO</th><th>Atraso vs corte (días)</th><th>Distrito</th><th>Canal</th><th>Plan</th><th class="num">Factura</th></tr></thead><tbody>
 <?php foreach($detailRows as $d):?><tr class="<?=$d['_class']==='PREVENTIVO M1'?'nppf-prevent-row':''?>"><td><?=np_h($d['cuenta'])?></td><td><strong><?=np_h(strtoupper($d['_cohort']))?></strong></td><td><?=np_h($d['fecha_activacion'])?></td><td><?=np_h($d['_monthly_cut'])?></td><td><?=np_h($d['_due'])?></td><td><span class="nppf-pill <?=$d['_class']==='PREVENTIVO M1'?'nppf-prevent-label':'nppf-risk'?>"><?=np_h($d['_class'])?></span></td><td><?php if($d['_reverso']):?><span class="nppf-pill nppf-caution" title="El banco revirtió el pago. La cuenta permanece como NPPF.">REVERSO</span><?php else:?><?=np_h($d['tipo'])?><?php endif;?></td><td><?=np_h($d['_atraso_corte'])?></td><td><?=np_h($d['distrito'])?></td><td><?=np_h($d['canal_venta'])?></td><td><?=np_h($d['desc_plan'])?></td><td class="num"><?=number_format((float)$d['monto_factura'],2,'.',',')?></td></tr><?php endforeach;?>
 <?php if(!$detailRows):?><tr><td colspan="12" class="center">Sin cuentas pendientes certificadas en M4, M3, M2, M1 ni Preventivo.</td></tr><?php endif;?>
 </tbody></table></div></section>
@@ -1719,7 +1702,7 @@ body.page-ranking .table-wrap:has(>#nppfTable){
    }));
    repaint();
  }
- const days=document.querySelectorAll('#daysGrid .weekday-day'),input=document.getElementById('diasInput');
+ const days=document.querySelectorAll('#daysGrid .weekday-day:not([disabled])'),input=document.getElementById('diasInput');
  function syncDays(){if(!input)return;let sel=[...days].filter(b=>b.classList.contains('selected-start')).map(b=>Number(b.dataset.day));if(!sel.length){days[0]?.classList.add('selected-start','selected-end');sel=[1]}input.value=sel.join(',')}
  days.forEach(b=>b.addEventListener('click',()=>{b.classList.toggle('selected-start');b.classList.toggle('selected-end');syncDays()}));
  document.getElementById('fullWeek')?.addEventListener('click',()=>{days.forEach(b=>b.classList.add('selected-start','selected-end'));syncDays()});
