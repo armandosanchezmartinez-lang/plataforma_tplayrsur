@@ -1,6 +1,6 @@
 <?php
 declare(strict_types=1);
-/** Talia Pulso · Consulta pública OS / Cuenta · v1.0.34
+/** Talia Pulso · Consulta pública OS / Cuenta · v1.0.36
  *  Archivo independiente: no carga sesión, Pulso ni WordPress.
  */
 ini_set('display_errors', '0');
@@ -80,6 +80,7 @@ function tp_lookup_batch(array $identifiers, callable $search): array {
             $public['_source'] = $source;
             $public['_folio'] = (string)($row[9] ?? '');
             $public['_fecha_cierre'] = (string)($row[10] ?? '');
+            $public['_subcanal'] = (string)($row[12] ?? '');
             if (isset($seen[$key])) {
                 $existingIndex = $seen[$key];
                 if ($source === 'talia' && ($rows[$existingIndex]['_source'] ?? '') !== 'talia') {
@@ -167,7 +168,7 @@ function tp_lookup_sales_table(mysqli $db, string $prefix): string {
     $available = [];
     while ($column = $columns->fetch_assoc()) $available[strtolower((string)$column['Field'])] = true;
     $columns->free();
-    foreach (['os','id_cuenta_brm','canal_venta','nombre_empleado','jefe_plaza','jefe_ventas','distrital','ciudad','fecha_cierre','folio_empleado','id'] as $required) {
+    foreach (['os','id_cuenta_brm','canal_venta','subcanal','nombre_empleado','jefe_plaza','jefe_ventas','distrital','ciudad','fecha_cierre','folio_empleado','id'] as $required) {
         if (!isset($available[$required])) throw new RuntimeException('Falta columna ' . $required . ' en tabla de ventas.');
     }
     return $table;
@@ -178,7 +179,7 @@ function tp_lookup_search(mysqli $db, string $table, array $identifier, string $
     $prefixed = 'OS-' . $digits;
     // Exact equality on stored identifiers; do not cast to numbers or strip zeros.
     $where = $identifier['osOnly'] ? '`os` IN (?, ?)' : '(`os` IN (?, ?) OR `id_cuenta_brm` = ?)';
-    $sql = 'SELECT `os`, `id_cuenta_brm`, `canal_venta`, `nombre_empleado`, `distrital`, `jefe_ventas`, `jefe_plaza`, `ciudad`, `id`, `folio_empleado`, `fecha_cierre`'
+    $sql = 'SELECT `os`, `id_cuenta_brm`, `canal_venta`, `nombre_empleado`, `distrital`, `jefe_ventas`, `jefe_plaza`, `ciudad`, `id`, `folio_empleado`, `fecha_cierre`, `subcanal`'
         . ' FROM `' . $table . '` WHERE ' . $where
         . ' ORDER BY `fecha_cierre` DESC, `id` DESC LIMIT ' . (TP_LOOKUP_MAX_RESULTS + 1);
     $stmt = $db->prepare($sql);
@@ -186,10 +187,11 @@ function tp_lookup_search(mysqli $db, string $table, array $identifier, string $
         if ($identifier['osOnly']) $stmt->bind_param('ss', $digits, $prefixed);
         else $stmt->bind_param('sss', $digits, $prefixed, $digits);
         $stmt->execute();
-        $stmt->bind_result($os, $account, $channel, $seller, $districtManager, $salesManager, $plazaManager, $city, $id, $folio, $closeDate);
+        $stmt->bind_result($os, $account, $channel, $seller, $districtManager, $salesManager, $plazaManager, $city, $id, $folio, $closeDate, $subchannel);
         $rows = [];
         while ($stmt->fetch()) {
-            $rows[] = [$os, $account, $channel, $seller, $districtManager, $salesManager, $plazaManager, $city, $id, $folio, $closeDate, $source];
+            // Public columns remain 0..7. Internal source stays at 11; subcanal is appended at 12.
+            $rows[] = [$os, $account, $channel, $seller, $districtManager, $salesManager, $plazaManager, $city, $id, $folio, $closeDate, $source, $subchannel];
         }
         $truncated = count($rows) > TP_LOOKUP_MAX_RESULTS;
         return [array_slice($rows, 0, TP_LOOKUP_MAX_RESULTS), $truncated];
@@ -207,7 +209,7 @@ function tp_lookup_system_sales_table(mysqli $db): string {
     $available = [];
     while ($column = $columns->fetch_assoc()) $available[strtolower((string)$column['Field'])] = true;
     $columns->free();
-    foreach (['os','id_cuenta_brm','canal_venta','nombre_empleado','jefe_plaza','jefe_ventas','distrital','ciudad','fecha_cierre','folio_empleado','id'] as $required) {
+    foreach (['os','id_cuenta_brm','canal_venta','subcanal','nombre_empleado','jefe_plaza','jefe_ventas','distrital','ciudad','fecha_cierre','folio_empleado','id'] as $required) {
         if (!isset($available[$required])) throw new RuntimeException('Falta columna ' . $required . ' en ventas del sistema.');
     }
     return $table;
@@ -405,7 +407,42 @@ function tp_lookup_resolve_sales_hc(array $rows, mysqli $system): array {
             $rows[$index] = tp_lookup_hc_project($row, $result, $photo, $photoCommissionCache[$photoKey]);
         }
     }
+    $rows = tp_lookup_apply_channel_contact_overrides($rows);
     return tp_lookup_add_contact_numbers($rows, $system);
+}
+
+/** v1.0.36 · Excepciones de contacto por canal.
+ * Sólo sustituyen el identificador usado para buscar la línea/whats_id; la jerarquía HC visible no cambia.
+ * - Call Center, excepto subcanal que contenga "Venta Técnico" -> talento 65077124.
+ * - Ecommerce -> talento 17116288.
+ */
+function tp_lookup_apply_channel_contact_overrides(array $rows): array {
+    $normalize = static function($value): string {
+        $value = trim((string)$value);
+        $value = strtr($value, [
+            'Á'=>'A','É'=>'E','Í'=>'I','Ó'=>'O','Ú'=>'U','Ü'=>'U','Ñ'=>'N',
+            'á'=>'a','é'=>'e','í'=>'i','ó'=>'o','ú'=>'u','ü'=>'u','ñ'=>'n',
+        ]);
+        $value = preg_replace('/\s+/u', ' ', $value) ?? $value;
+        return strtoupper($value);
+    };
+
+    foreach ($rows as &$row) {
+        $channel = $normalize($row[2] ?? '');
+        $subchannel = $normalize($row['_subcanal'] ?? '');
+
+        if ($channel === 'ECOMMERCE') {
+            $row['_contact_base'] = '17116288';
+            $row['_contact_override'] = 'ecommerce';
+            continue;
+        }
+        if ($channel === 'CALL CENTER' && strpos($subchannel, 'VENTA TECNICO') === false) {
+            $row['_contact_base'] = '65077124';
+            $row['_contact_override'] = 'call_center';
+        }
+    }
+    unset($row);
+    return $rows;
 }
 
 /** Buscar línea por numero_base_comisiones del Coach o del Líder (si VACANTE).
@@ -574,8 +611,8 @@ if ($method === 'POST') {
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex,nofollow,noarchive">
     <title>Consulta OS o Cuenta · Talia Pulso</title>
-    <link rel="stylesheet" href="../assets/css/consulta_os_cuenta.css?v=1.0.34">
-    <script src="../assets/js/consulta_os_cuenta.js?v=1.0.34" defer></script>
+    <link rel="stylesheet" href="../assets/css/consulta_os_cuenta.css?v=1.0.36">
+    <script src="../assets/js/consulta_os_cuenta.js?v=1.0.36" defer></script>
 </head>
 <body>
 <main class="lookup-shell">
