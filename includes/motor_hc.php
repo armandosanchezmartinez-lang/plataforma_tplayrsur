@@ -1,12 +1,17 @@
 <?php
 declare(strict_types=1);
 /**
- * TalIA / TotalXpedient · MOTOR HC v0.6.9 · HIC + PRODUCTIVIDAD CENTRALIZADA · PATCH STATUS v5
+ * TalIA / TotalXpedient · MOTOR HC v0.6.10 QA · HIC + CONTINUIDAD HISTORICA DE BAJAS
  * ============================================================================
- * Ubicación QA: /plataforma/includes/motor_hc_v0.6.9.php
+ * Ubicación QA propuesta: /plataforma/includes/motor_hc.php (tras aprobar pruebas)
  * Contrato: RankingAtribucionServiceV06(mysqli $conexion).
  * Fuentes: instalaciones, hc, hc_standby, historial_identidad_colaborador (HIC).
  * Escritura en BD: ninguna. Solo consultas de lectura.
+ * PATCH 02-DIC-2026: atribución histórica de vendedores ausentes de HC semanal.
+ * No reincorpora personas ni plazas al Headcount. Fuente HC_HISTORICO_AUSENCIA.
+ * El rescate se limita a 8 semanas y requiere identidad + cadena inequívocas.
+ * La ausencia en HC no demuestra por sí sola una BAJA; el motivo se registra en HIC.
+ * Compatible con el contrato de Ranking 0.6.8 y Motor Productividad 0.6.9.
  *
  * EXTENSIÓN ADITIVA 22-OCT-2026: construcción de fotografía productiva,
  * jornadas-persona STANDBY y cálculo de productividad centralizados.
@@ -93,6 +98,10 @@ final class RankingAtribucionServiceV06
 {
     private mysqli $db;
     private const DISTRITOS = ['CANCUN', 'COATZA-MINA', 'MERIDA', 'TUXTLA', 'VILLAHERMOSA'];
+
+    /** Retroceso máximo desde la semana de instalación; evita atribuciones indefinidas. */
+    private const MAX_SEMANAS_HC_HISTORICO = 8;
+
 
     public function __construct(mysqli $db)
     {
@@ -920,11 +929,86 @@ final class RankingAtribucionServiceV06
     }
 
     /**
+     * Rescate dirigido de vendedores ausentes de la foto de la semana de instalación.
+     * La tabla hc ya conserva las semanas anteriores: NO se necesitan nuevas plazas
+     * ni modificaciones a Headcount. Consulta sólo folios pendientes y carga la
+     * fotografía COMPLETA del período histórico para certificar la cadena real.
+     *
+     * HIC conserva equivalencias de identidad. Las bajas registradas en HIC con
+     * numero_talento_nuevo=NULL no crean equivalencias (resolverEquivalenciasHic
+     * ya las ignora); se usan para auditoría administrativa, no para inferir HC.
+     *
+     * Importante: esta búsqueda NO certifica nada; resolverFilas valida identidad
+     * única, misma fotografía, posición de coach y plaza de líder sin suposiciones.
+     */
+    private function anexarFotosHistoricasPendientes(
+        array $filas,
+        array $hc,
+        array $equivalenciasHic=[]
+    ): array {
+        $folios=[];
+        $primeraFecha=null;
+        $ultimaFecha=null;
+        foreach ($filas as $fila) {
+            if (($fila['fuente']??'')!=='PENDIENTE_HC'
+                || ($fila['estado']??'')!=='SIN_ASOCIACION_HC'
+                || ($fila['identidad_hic']??'')==='HIC_AMBIGUA') continue;
+            // Si dos folios históricos HIC convergen a una misma persona, el
+            // folio original puede ser NULL; usar su identidad canónica y aliases.
+            $original=trim((string)($fila['vendedor_folio_original']??$fila['vendedor_id']??''));
+            $fecha=substr((string)($fila['fecha']??''),0,10);
+            if ($original==='' || $original==='-' || $original==='VACANTE'
+                || !preg_match('/^\d{4}-\d{2}-\d{2}$/',$fecha)) continue;
+            $folios[$original]=true;
+            foreach (($equivalenciasHic[$original]??[]) as $alias) {
+                $alias=trim((string)$alias);
+                if ($alias!=='' && $alias!=='-' && $alias!=='VACANTE') $folios[$alias]=true;
+            }
+            if ($primeraFecha===null || $fecha<$primeraFecha) $primeraFecha=$fecha;
+            if ($ultimaFecha===null || $fecha>$ultimaFecha) $ultimaFecha=$fecha;
+        }
+        if (!$folios || $primeraFecha===null || $ultimaFecha===null) return $hc;
+
+        $minDate=(new DateTimeImmutable($primeraFecha))->modify('-'.(7*self::MAX_SEMANAS_HC_HISTORICO).' days');
+        $maxDate=new DateTimeImmutable($ultimaFecha);
+        $minWeek=(int)$minDate->format('o')*100+(int)$minDate->format('W');
+        $maxWeek=(int)$maxDate->format('o')*100+(int)$maxDate->format('W');
+
+        // Consultas acotadas para que una lista grande de pendientes no genere
+        // una instrucción SQL inmanejable. El filtro por talento evita descargar
+        // toda la plantilla de cada semana a priori.
+        $fotosNecesarias=[];
+        foreach (array_chunk(array_keys($folios),150) as $parte) {
+            $marcadores=implode(',',array_fill(0,count($parte),'?'));
+            $sql="SELECT DISTINCT anio,semana FROM hc
+                  WHERE numero_talento_gs IN ($marcadores)
+                    AND (anio*100+semana)>=? AND (anio*100+semana)<=?
+                  ORDER BY anio DESC,semana DESC";
+            $rows=$this->query($sql,str_repeat('s',count($parte)).'ii',array_merge($parte,[$minWeek,$maxWeek]));
+            foreach ($rows as $r) {
+                $a=(int)$r['anio'];$sem=(int)$r['semana'];
+                if ($a>0 && $sem>=1 && $sem<=53) $fotosNecesarias[$a.'-'.$sem]=[$a,$sem];
+            }
+        }
+        foreach ($fotosNecesarias as $key=>[$anio,$semana]) {
+            if (isset($hc['datos'][$key])) continue;
+            $hc['datos'][$key]=$this->query(
+                'SELECT anio,semana,distrito,numero_talento_gs,nombre_colaborador,id_posicion,posicion_lr,nombre_linea_reporte,puesto_lr,status,fecha_alta
+                 FROM hc WHERE anio=? AND semana=?',
+                'ii',[$anio,$semana]
+            );
+        }
+        // NO agregar fotos retroactivas a hc['fotos']: ese contrato es la foto
+        // operativa del rango, y su alteración afectaría HC, jornadas y STANDBY.
+        return $hc;
+    }
+
+    /**
      * Resuelve sin escribir DB; devuelve una fila por cuenta dentro del alcance.
      * $equivalenciasTalento: solo relaciones HIC previamente validadas de la MISMA persona.
      * Si hay conflicto real, nunca lo resuelve alfabéticamente.
      */
-    public function resolverFilas(array $eventos, array $hc, array $equivalenciasTalento=[], array $canonicosTalento=[], array $estadosHic=[]): array
+    public function resolverFilas(array $eventos, array $hc, array $equivalenciasTalento=[], array $canonicosTalento=[], array $estadosHic=[], bool $permitirHistorico=false): array
     {
         // Índices POR fotografía, no por fotografía actual global: jamás usar HC futuro.
         $indices=[];
@@ -1060,18 +1144,92 @@ final class RankingAtribucionServiceV06
                     }
                 }
             }
+            // Si HC S perdió a la persona/posición por optimización, buscar la
+            // última fotografía ANTERIOR que todavía la tenía. No usar fotos
+            // posteriores, ni resolver por posiciones compartidas o por nombres.
+            // No rescatar si el vendedor existe en HC S pero su cadena es rota:
+            // ese caso requiere auditoría estructural, no una atribución vieja.
+            $fotoHistorica=null;
+            $semanasHistorico=null;
+            if ($permitirHistorico && count($candidatos)===0 && $seller!==null
+                && !$hicAmbiguo && !$fechaAmbigua && $fotoKey!==null
+                && empty($indices[$fotoKey]['personas'][$seller])) {
+                $semanaEvento=(new DateTimeImmutable($fecha))->modify('monday this week');
+                $candidatas=[];
+                foreach (array_keys($hc['datos']) as $keyFoto) {
+                    if (!preg_match('/^(\d{4})-(\d{1,2})$/',$keyFoto,$m)) continue;
+                    $monday=(new DateTimeImmutable())->setISODate((int)$m[1],(int)$m[2],1)->setTime(0,0);
+                    if ($monday >= $semanaEvento) continue;
+                    $difDias=(int)$monday->diff($semanaEvento)->days;
+                    if ($difDias>7*self::MAX_SEMANAS_HC_HISTORICO) continue;
+                    if (!empty($indices[$keyFoto]['personas'][$seller])) $candidatas[$monday->format('Ymd')]=$keyFoto;
+                }
+                krsort($candidatas,SORT_STRING);
+                foreach ($candidatas as $keyFoto) {
+                    $asientos=$indices[$keyFoto]['personas'][$seller]??[];
+                    // En la foto MÁS RECIENTE con esa identidad: exigir una sola
+                    // plaza. Si está duplicada o sin cadena no retroceder a una
+                    // foto todavía más antigua (podría atribuir a otro equipo).
+                    if (count($asientos)!==1) break;
+                    $h=array_values($asientos)[0];
+                    $district=self::normalizarDistrito($h['distrito']??null);
+                    $coachPos=trim((string)($h['posicion_lr']??''));
+                    $coach=($district!==null && $coachPos!=='')
+                        ? ($indices[$keyFoto]['coaches'][$district][$coachPos]??null) : null;
+                    if (!$coach) break;
+                    // Fuente instalaciones = corroboración, nunca autoridad para
+                    // inventar un coach/líder. Si el evento declara un responsable
+                    // distinto del HC histórico, dejar pendiente de auditoría.
+                    $coachRegistrado=self::isValidName($evs[0]['coach']??null)
+                        ? $coachOriginal : null;
+                    $liderRegistrado=self::isValidName($evs[0]['lider']??null)
+                        ? self::nameKey((string)$evs[0]['lider']) : null;
+                    if ($coachRegistrado===null && $liderRegistrado===null) break;
+                    if ($coachRegistrado!==null
+                        && self::nameKey((string)$coach['coach_nombre'])!==$coachRegistrado) break;
+                    if ($liderRegistrado!==null) {
+                        $partes=explode('|',(string)$coach['lider_id'],2);
+                        $posLider=$partes[1]??'';
+                        $nombresLider=[];
+                        foreach (($hc['datos'][$keyFoto]??[]) as $plaza) {
+                            if (self::normalizarDistrito($plaza['distrito']??null)!==$district
+                                || trim((string)($plaza['id_posicion']??''))!==$posLider) continue;
+                            $nombresLider[self::nameKey((string)($plaza['nombre_colaborador']??''))]=true;
+                        }
+                        if (count($nombresLider)!==1 || !isset($nombresLider[$liderRegistrado])) break;
+                    }
+                    $key=$coach['lider_id'].'|'.$coachPos;
+                    $coach['vendedor_nombres']=[];
+                    $coach['vendedor_fechas_alta']=[];
+                    $nomHist=self::norm($h['nombre_colaborador']??'');
+                    if (self::isValidName($nomHist)) $coach['vendedor_nombres'][$nomHist]=true;
+                    $altaHist=substr(trim((string)($h['fecha_alta']??'')),0,10);
+                    if ($altaHist!=='' && $altaHist!=='0000-00-00')
+                        $coach['vendedor_fechas_alta'][$altaHist]=true;
+                    $candidatos[$key]=$coach;
+                    $fotoHistorica=$keyFoto;
+                    $diaFoto=(new DateTimeImmutable())->setISODate((int)explode('-',$keyFoto)[0],(int)explode('-',$keyFoto)[1],1)->setTime(0,0);
+                    $semanasHistorico=intdiv((int)$diaFoto->diff($semanaEvento)->days,7);
+                    break;
+                }
+            }
+
             $estado='OK'; $fuente='HC_FOTO'; $lid=null; $coachId=null; $coachNombre=null;
             $vendedorNombre=null; $vendedorFechaAlta=null;
             if (count($candidatos)===1) {
                 $c=array_values($candidatos)[0];
                 $lid=$c['lider_id']; $coachId=$c['coach_id']; $coachNombre=$c['coach_nombre'];
+                if ($fotoHistorica!==null) {
+                    $fuente='HC_HISTORICO_AUSENCIA';
+                    $estado='ATRIBUCION_HISTORICA_HC';
+                }
                 $nombresHist=array_keys($c['vendedor_nombres']??[]);
                 if (count($nombresHist)===1) $vendedorNombre=(string)$nombresHist[0];
                 $fechasAltaHist=array_keys($c['vendedor_fechas_alta']??[]);
                 sort($fechasAltaHist,SORT_STRING);
                 if ($fechasAltaHist) $vendedorFechaAlta=(string)$fechasAltaHist[0];
                 // Evento líder es informativo: una posición nunca se invalida por nombre.
-                if ($coachOriginal!==null && self::nameKey($coachNombre)!==$coachOriginal) $estado='CAMBIO_ESTRUCTURA_COACH';
+                if ($fotoHistorica===null && $coachOriginal!==null && self::nameKey($coachNombre)!==$coachOriginal) $estado='CAMBIO_ESTRUCTURA_COACH';
             } else {
                 // HC no certificado: la cuenta permanece en AUDITORIA, jamás bajo
                 // un líder comercial inferido ni como venta certificada.
@@ -1095,7 +1253,9 @@ final class RankingAtribucionServiceV06
                 'identidad_hic'=>$hicAmbiguo?'HIC_AMBIGUA':($seller!==null && $seller!==$original?'HIC_VERIFICABLE':'DIRECTA_O_SIN_HIC'),
                 'coach_evento'=>$coachNombre,'lider_evento_id'=>$liderOriginal,
                 'coach_evento_original'=>$coachOriginal,'fuente'=>$fuente,
-                'estado'=>$estado,'hc_foto'=>$fotoKey,'filas_origen'=>count($evs)
+                'estado'=>$estado,'hc_foto'=>($fotoHistorica??$fotoKey),'hc_foto_semana_evento'=>$fotoKey,
+                 'hc_foto_atribucion'=>($fotoHistorica??$fotoKey),'semanas_hc_retroceso'=>$semanasHistorico,
+                 'filas_origen'=>count($evs)
             ];
         }
         return $out;
@@ -1127,14 +1287,26 @@ final class RankingAtribucionServiceV06
         }
         $standby=$this->cargarStandby($desde,$hasta,$diasIso,$hic['canonicos']);
         $filas=$this->resolverFilas($eventos,$hc,$map,$hic['canonicos'],$hic['estados']);
-        // Los candidatos pueden ser de otra región o no existir en HC.
-        // Únicamente las cuentas HC con jerarquía ÚNICA suman en Ranking.
+        $hayAusentes=false;
+        foreach ($filas as $fila) {
+            if (($fila['estado']??'')==='SIN_ASOCIACION_HC' && ($fila['fuente']??'')==='PENDIENTE_HC') {
+                $hayAusentes=true;break;
+            }
+        }
+        if ($hayAusentes) {
+            $hcAmpliado=$this->anexarFotosHistoricasPendientes($filas,$hc,$map);
+            // También es imprescindible reintentar si S47 ya estaba cargada
+            // (por ejemplo, una consulta mensual que abarca S47 y S48).
+            $filas=$this->resolverFilas($eventos,$hcAmpliado,$map,$hic['canonicos'],$hic['estados'],true);
+        }
+        // Se conserva la versión pública 0.6.8. La fuente histórica queda
+        // explícitamente identificada y SÓLO suma cuando su cadena es única.
         $certificadas=array_values(array_filter($filas,static fn($r)=>
-            ($r['fuente']??'')==='HC_FOTO' && ($r['lider_id']??null)!==null
-            && ($r['coach_id']??null)!==null
+            in_array(($r['fuente']??''),['HC_FOTO','HC_HISTORICO_AUSENCIA'],true)
+            && ($r['lider_id']??null)!==null && ($r['coach_id']??null)!==null
         ));
         $pendientes=array_values(array_filter($filas,static fn($r)=>
-            ($r['fuente']??'')!=='HC_FOTO'
+            !in_array(($r['fuente']??''),['HC_FOTO','HC_HISTORICO_AUSENCIA'],true)
         ));
         $seleccion=self::filtrar($certificadas,$idLider,$idCoach,$idVendedor);
         if (count($certificadas)+count($pendientes)!==count($filas)) {
@@ -1150,6 +1322,8 @@ final class RankingAtribucionServiceV06
             'conciliacion_comercial'=>[
                 'total_todos_origenes'=>count($filas),
                 'certificadas_region_sur'=>count($certificadas),
+                'certificadas_foto_semanal'=>count(array_filter($certificadas,static fn($r)=>($r['fuente']??'')==='HC_FOTO')),
+                'recuperadas_hc_historico'=>count(array_filter($certificadas,static fn($r)=>($r['fuente']??'')==='HC_HISTORICO_AUSENCIA')),
                 'pendientes_hc_o_fuera_scope'=>count($pendientes),
                 'verificada'=>count($certificadas)+count($pendientes)===count($filas),
                 'motivos_pendientes'=>self::conciliar($pendientes)['estados_no_ok'],
