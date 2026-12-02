@@ -5123,6 +5123,92 @@ if ($tx_geo_sum_count > 0) {
 // Este bloque no modifica ni limita las fechas de los demás indicadores.
 require_once __DIR__.'/includes/motor_nppf.php';
 $tx_nppf_version_reglas = NppfReglasCanonicas::VERSION;
+
+// Renderizadores NPPF compartidos por todos los perfiles del Dashboard.
+if (!function_exists('tx360_class_rate')) {
+    function tx360_class_rate(?float $pct): string {
+        if ($pct === null) return 'na';
+        if ($pct < 4) return 'good';
+        if ($pct <= 5) return 'warn';
+        return 'bad';
+    }
+}
+if (!function_exists('tx360_render_list_card')) {
+    function tx360_render_list_card(array $tx360, string $group, string $dimension, string $title): void {
+        $rows = $tx360['groups'][$group][$dimension] ?? [];
+        $groupTotal = $tx360['totals'][$group] ?? ['nppf'=>0,'ins'=>0,'prevent'=>0];
+        $esc=static fn($v)=>htmlspecialchars((string)$v,ENT_QUOTES,'UTF-8');
+        echo '<div class="tx360-card tx360-dynamic-list" data-dimension="'.$esc($dimension).'">';
+        echo '<div class="tx360-card-title">'.$esc($title).'</div>';
+        $subtitle = $group==='older' ? 'Cosechas '.implode(' / ',array_map(static fn($m)=>$tx360['cohortLabels'][$m]??'N/D',['m4','m3','m2'])) : 'Cosecha '.($tx360['cohortLabels']['m1']??'N/D');
+        echo '<div class="tx360-subtitle">'.$esc($subtitle).'</div>';
+        echo '<div class="tx360-total">NPPF <strong>'.number_format((float)$groupTotal['nppf']).' / '.number_format((float)$groupTotal['ins']).'</strong> · '.(tx360_rate($groupTotal)===null?'N/D':number_format((float)tx360_rate($groupTotal),2).'%');
+        if($group==='m1')echo ' · <em>Preventivo '.number_format((float)$groupTotal['prevent']).'</em>';
+        echo '</div><div class="tx360-items">';
+        foreach($rows as $name=>$row){
+            $pct=tx360_rate($row);$class=tx360_class_rate($pct);
+            $bar=$pct===null?0:min(100,$pct*6);
+            echo '<div class="tx360-item">';
+            echo '<div class="tx360-line"><strong title="'.$esc($name).'">'.$esc($name).'</strong>';
+            if($group==='older')echo '<span class="tx360-rate '.$class.'">'.($pct===null?'N/D':number_format($pct,2).'%').'</span>';
+            echo '</div>';
+            if($group==='m1'){
+                $prevPct=($row['ins']??0)>0?100*(float)($row['prevent']??0)/(float)$row['ins']:null;
+                $prevBar=$prevPct===null?0:min(100,$prevPct*6);
+                echo '<div class="tx360-m1-bars">';
+                echo '<div class="tx360-m1-col"><div class="tx360-m1-label"><span>M1</span><b class="tx360-rate '.$class.'">'.($pct===null?'N/D':number_format($pct,2).'%').'</b></div><div class="tx360-track"><div class="tx360-fill '.$class.'" style="width:'.$bar.'%"></div></div></div>';
+                echo '<div class="tx360-m1-col"><div class="tx360-m1-label"><span>Preventivo</span><b class="tx360-prevent-label">'.($prevPct===null?'N/D':number_format($prevPct,2).'%').'</b></div><div class="tx360-track"><div class="tx360-fill tx360-prevent-fill" style="width:'.$prevBar.'%"></div></div></div>';
+                echo '</div>';
+            }else echo '<div class="tx360-track"><div class="tx360-fill '.$class.'" style="width:'.$bar.'%"></div></div>';
+            echo '<div class="tx360-line tx360-mini"><span>'.number_format((float)$row['nppf']).' / '.number_format((float)$row['ins']).' instalaciones</span>';
+            if($group==='m1')echo '<span>Prev. '.number_format((float)$row['prevent']).'</span>';
+            echo '</div></div>';
+        }
+        echo '</div></div>';
+    }
+}
+if (!function_exists('tx360_render_cluster_card')) {
+    function tx360_render_cluster_card(array $tx360, string $which): void {
+        $esc=static fn($v)=>htmlspecialchars((string)$v,ENT_QUOTES,'UTF-8');
+        $isTop=$which==='top';
+        echo '<div class="tx360-card tx360-cluster-card" data-half="'.$which.'">';
+        echo '<div class="tx360-card-title">'.($isTop?'TOP · Mejor NPPF por Clúster':'BOTTOM · Peor NPPF por Clúster').'</div>';
+        echo '<div class="tx360-subtitle">'.($isTop?'Menor':'Mayor').' tasa NPPF · Distrito incluido · Desliza para ver toda la mitad</div>';
+        if (!empty($tx360['clusters']['error']))echo '<div class="tx360-message">'.$esc($tx360['clusters']['error']).'</div>';
+        echo '<div class="tx360-cluster-count"></div><div class="tx360-cluster-list" tabindex="0" aria-label="Lista desplazable de clústeres"></div>';
+        echo '<div class="tx360-package-legend">Orden por tasa NPPF; en empates, primero mayor volumen. Revisa siempre el denominador.</div></div>';
+    }
+}
+if (!function_exists('tx360_render_packages_comparison')) {
+    function tx360_render_packages_comparison(array $tx360): void {
+        $rank = $tx360['package_rank'] ?? array_slice(array_keys($tx360['packages']['older'] ?? []),0,8);
+        $esc = static fn($s) => htmlspecialchars((string)$s, ENT_QUOTES,'UTF-8');
+        echo '<div class="tx360-card tx360-package-comparison">';
+        echo '<div class="tx360-card-title">NPPF · Paquetes de mayor volumen</div>';
+        echo '<div class="tx360-subtitle">Ordenados por instalaciones M4–M2, de mayor a menor. Mismo orden para comparar M1 y Preventivo.</div>';
+        if (!$rank) { echo '<div class="tx360-message">Sin instalaciones por paquete para las cosechas seleccionadas.</div></div>'; return; }
+        echo '<div class="tx360-package-columns">';
+        foreach (['older'=>'M4–M2 confirmado','m1'=>'M1 confirmado','prevent'=>'M1 preventivo'] as $key=>$title) {
+            $field = $key==='prevent'?'prevent':'nppf';
+            echo '<div class="tx360-package-column"><div class="tx360-package-colhead">'.$esc($title).'</div>';
+            foreach($rank as $name) {
+                $row=$tx360['packages'][$key][$name] ?? ['ins'=>0,'nppf'=>0,'prevent'=>0];
+                $ins=(int)($row['ins']??0);$cases=(int)($row[$field]??0);
+                $pct=$ins>0?round(100*$cases/$ins,2):null;
+                $bar=$pct===null?0:min(100,$pct*6);
+                $cls=$key==='prevent'?'tx360-prevent-fill':tx360_class_rate($pct);
+                $rate=$pct===null?'N/D':number_format($pct,2).'%';
+                echo '<div class="tx360-package-item">';
+                echo '<div class="tx360-package-name" title="'.$esc($name).'">'.$esc($name).'</div>';
+                echo '<div class="tx360-package-rate"><strong>'.($key==='prevent'?'<span class="tx360-prevent-label">'.$rate.'</span>':'<span class="tx360-rate '. $cls .'">'.$rate.'</span>').'</strong><span>'.number_format($cases).' / '.number_format($ins).' INS</span></div>';
+                echo '<div class="tx360-track"><div class="tx360-fill '.$cls.'" style="width:'.$bar.'%"></div></div>';
+                echo '</div>';
+            }
+            echo '</div>';
+        }
+        echo '</div><div class="tx360-package-legend">Porcentaje = casos de la cosecha / instalaciones del mismo paquete · Preventivo no se suma a NPPF.</div></div>';
+    }
+}
 ?>
 <!DOCTYPE html>
 <html lang="es">
@@ -7033,92 +7119,6 @@ $tx_index_render_kpi_comparativo = static function(string $codigo) use ($tx_cmp_
     </div>
     <?php endforeach; ?>
     </div><!-- dashboard-analytics-grid: cumplimiento + comparativos -->
-<?php
-if (!function_exists('tx360_class_rate')) {
-    function tx360_class_rate(?float $pct): string {
-        if ($pct === null) return 'na';
-        if ($pct < 4) return 'good';
-        if ($pct <= 5) return 'warn';
-        return 'bad';
-    }
-}
-if (!function_exists('tx360_render_list_card')) {
-    function tx360_render_list_card(array $tx360, string $group, string $dimension, string $title): void {
-        $rows = $tx360['groups'][$group][$dimension] ?? [];
-        $groupTotal = $tx360['totals'][$group] ?? ['nppf'=>0,'ins'=>0,'prevent'=>0];
-        $esc=static fn($v)=>htmlspecialchars((string)$v,ENT_QUOTES,'UTF-8');
-        echo '<div class="tx360-card tx360-dynamic-list" data-dimension="'.$esc($dimension).'">';
-        echo '<div class="tx360-card-title">'.$esc($title).'</div>';
-        $subtitle = $group==='older' ? 'Cosechas '.implode(' / ',array_map(static fn($m)=>$tx360['cohortLabels'][$m]??'N/D',['m4','m3','m2'])) : 'Cosecha '.($tx360['cohortLabels']['m1']??'N/D');
-        echo '<div class="tx360-subtitle">'.$esc($subtitle).'</div>';
-        echo '<div class="tx360-total">NPPF <strong>'.number_format((float)$groupTotal['nppf']).' / '.number_format((float)$groupTotal['ins']).'</strong> · '.(tx360_rate($groupTotal)===null?'N/D':number_format((float)tx360_rate($groupTotal),2).'%');
-        if($group==='m1')echo ' · <em>Preventivo '.number_format((float)$groupTotal['prevent']).'</em>';
-        echo '</div><div class="tx360-items">';
-        foreach($rows as $name=>$row){
-            $pct=tx360_rate($row);$class=tx360_class_rate($pct);
-            $bar=$pct===null?0:min(100,$pct*6);
-            echo '<div class="tx360-item">';
-            echo '<div class="tx360-line"><strong title="'.$esc($name).'">'.$esc($name).'</strong>';
-            if($group==='older')echo '<span class="tx360-rate '.$class.'">'.($pct===null?'N/D':number_format($pct,2).'%').'</span>';
-            echo '</div>';
-            if($group==='m1'){
-                $prevPct=($row['ins']??0)>0?100*(float)($row['prevent']??0)/(float)$row['ins']:null;
-                $prevBar=$prevPct===null?0:min(100,$prevPct*6);
-                echo '<div class="tx360-m1-bars">';
-                echo '<div class="tx360-m1-col"><div class="tx360-m1-label"><span>M1</span><b class="tx360-rate '.$class.'">'.($pct===null?'N/D':number_format($pct,2).'%').'</b></div><div class="tx360-track"><div class="tx360-fill '.$class.'" style="width:'.$bar.'%"></div></div></div>';
-                echo '<div class="tx360-m1-col"><div class="tx360-m1-label"><span>Preventivo</span><b class="tx360-prevent-label">'.($prevPct===null?'N/D':number_format($prevPct,2).'%').'</b></div><div class="tx360-track"><div class="tx360-fill tx360-prevent-fill" style="width:'.$prevBar.'%"></div></div></div>';
-                echo '</div>';
-            }else echo '<div class="tx360-track"><div class="tx360-fill '.$class.'" style="width:'.$bar.'%"></div></div>';
-            echo '<div class="tx360-line tx360-mini"><span>'.number_format((float)$row['nppf']).' / '.number_format((float)$row['ins']).' instalaciones</span>';
-            if($group==='m1')echo '<span>Prev. '.number_format((float)$row['prevent']).'</span>';
-            echo '</div></div>';
-        }
-        echo '</div></div>';
-    }
-}
-if (!function_exists('tx360_render_cluster_card')) {
-    function tx360_render_cluster_card(array $tx360, string $which): void {
-        $esc=static fn($v)=>htmlspecialchars((string)$v,ENT_QUOTES,'UTF-8');
-        $isTop=$which==='top';
-        echo '<div class="tx360-card tx360-cluster-card" data-half="'.$which.'">';
-        echo '<div class="tx360-card-title">'.($isTop?'TOP · Mejor NPPF por Clúster':'BOTTOM · Peor NPPF por Clúster').'</div>';
-        echo '<div class="tx360-subtitle">'.($isTop?'Menor':'Mayor').' tasa NPPF · Distrito incluido · Desliza para ver toda la mitad</div>';
-        if (!empty($tx360['clusters']['error']))echo '<div class="tx360-message">'.$esc($tx360['clusters']['error']).'</div>';
-        echo '<div class="tx360-cluster-count"></div><div class="tx360-cluster-list" tabindex="0" aria-label="Lista desplazable de clústeres"></div>';
-        echo '<div class="tx360-package-legend">Orden por tasa NPPF; en empates, primero mayor volumen. Revisa siempre el denominador.</div></div>';
-    }
-}
-if (!function_exists('tx360_render_packages_comparison')) {
-    function tx360_render_packages_comparison(array $tx360): void {
-        $rank = $tx360['package_rank'] ?? array_slice(array_keys($tx360['packages']['older'] ?? []),0,8);
-        $esc = static fn($s) => htmlspecialchars((string)$s, ENT_QUOTES,'UTF-8');
-        echo '<div class="tx360-card tx360-package-comparison">';
-        echo '<div class="tx360-card-title">NPPF · Paquetes de mayor volumen</div>';
-        echo '<div class="tx360-subtitle">Ordenados por instalaciones M4–M2, de mayor a menor. Mismo orden para comparar M1 y Preventivo.</div>';
-        if (!$rank) { echo '<div class="tx360-message">Sin instalaciones por paquete para las cosechas seleccionadas.</div></div>'; return; }
-        echo '<div class="tx360-package-columns">';
-        foreach (['older'=>'M4–M2 confirmado','m1'=>'M1 confirmado','prevent'=>'M1 preventivo'] as $key=>$title) {
-            $field = $key==='prevent'?'prevent':'nppf';
-            echo '<div class="tx360-package-column"><div class="tx360-package-colhead">'.$esc($title).'</div>';
-            foreach($rank as $name) {
-                $row=$tx360['packages'][$key][$name] ?? ['ins'=>0,'nppf'=>0,'prevent'=>0];
-                $ins=(int)($row['ins']??0);$cases=(int)($row[$field]??0);
-                $pct=$ins>0?round(100*$cases/$ins,2):null;
-                $bar=$pct===null?0:min(100,$pct*6);
-                $cls=$key==='prevent'?'tx360-prevent-fill':tx360_class_rate($pct);
-                $rate=$pct===null?'N/D':number_format($pct,2).'%';
-                echo '<div class="tx360-package-item">';
-                echo '<div class="tx360-package-name" title="'.$esc($name).'">'.$esc($name).'</div>';
-                echo '<div class="tx360-package-rate"><strong>'.($key==='prevent'?'<span class="tx360-prevent-label">'.$rate.'</span>':'<span class="tx360-rate '. $cls .'">'.$rate.'</span>').'</strong><span>'.number_format($cases).' / '.number_format($ins).' INS</span></div>';
-                echo '<div class="tx360-track"><div class="tx360-fill '.$cls.'" style="width:'.$bar.'%"></div></div>';
-                echo '</div>';
-            }
-            echo '</div>';
-        }
-        echo '</div><div class="tx360-package-legend">Porcentaje = casos de la cosecha / instalaciones del mismo paquete · Preventivo no se suma a NPPF.</div></div>';
-    }
-}
-?>
     <!-- NPPF 360: dos renglones ejecutivos antes de ARPU. -->
     <section class="tx360-section" aria-label="Calidad de venta NPPF">
         <div class="tx360-heading"><div><strong>Calidad de venta · NPPF</strong>
