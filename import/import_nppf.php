@@ -1,6 +1,6 @@
 <?php
 /**
- * TotalXpedient / TalIA - Importador NPPF v1.0.2 (2026-11-19)
+ * TotalXpedient / TalIA - Importador NPPF v1.0.4 (2026-12-05)
  * Destino: import/import_nppf.php
  * Requiere las 6 tablas y 2 vistas del esquema totalxpedient_nppf_esquema_v1.sql.
  * Corte NACIONAL diferencial: carga manifiesto -> detalles que cambian -> indicadores ->
@@ -381,10 +381,10 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && isset($_GET['action'])) {
 </head>
 <body>
 <main class="card">
-<div class="meta">TOTALXPEDIENT / TALIA · NPPF v1.0.2</div>
+<div class="meta">TOTALXPEDIENT / TALIA · NPPF v1.0.4</div>
 <h1>Importación diferencial de NPPF</h1>
 <p class="subtitle">Corte nacional acumulado · Cuentas pendientes · Indicadores oficiales por cosecha · Importación por lotes recuperable</p>
-<label for="file" class="drop"><strong>Selecciona el archivo NPPF (.xlsb)</strong><small id="fileName">Formato AAAAMMDD_NPPF 2019 - 2026.xlsb</small></label>
+<label for="file" class="drop"><strong>Selecciona el archivo NPPF (.xlsb)</strong><small id="fileName">Formato AAAAMMDD_NPPF 2019 - AAAA.xlsb (año variable)</small></label>
 <input id="file" type="file" accept=".xlsb">
 <div class="summary" id="summary" hidden>
 <div class="tile"><small>Fecha del corte</small><b id="cutDate">—</b></div>
@@ -452,15 +452,38 @@ function dateFromName(file){let m=file.match(/^(20\d{2})(\d{2})(\d{2})_NPPF\b/i)
  const date=`${y}-${mo}-${d}`,parsed=new Date(`${date}T12:00:00Z`);
  if(!Number.isFinite(parsed.getTime())||parsed.toISOString().slice(0,10)!==date)throw Error('Fecha de corte inválida en el archivo.');return date;
 }
-function buildIndicators(sheet){
+function buildIndicators(sheet, expectedYear){
  if(!sheet)throw Error('Falta la hoja 1.0 NPPF.');
- // Solo lectura acotada: la hoja contiene formato sobrante (16 mil filas x 283 columnas).
- const grid=XLSX.utils.sheet_to_json(sheet,{header:1,raw:true,defval:null,blankrows:true,range:'A1:AK150'});
- const mark=grid.findIndex(row=>Number(row[4])===2026 && norm(row[34]).includes('INST2026'));
- if(mark<0)throw Error('No se encontró matriz de indicadores 2026 en la hoja 1.0 NPPF.');
- const monthHeaders=grid[mark+1]||[];let months=[];
- for(let j=4;j<=33;j+=3){const mm=MONTHS.indexOf(String(monthHeaders[j]??'').trim().toUpperCase());if(mm>=0)months.push({month:mm+1,col:j});}
- if(months.length===0)throw Error('No se reconocieron los meses en 1.0 NPPF.');
+ const year=Number(expectedYear);
+ if(!Number.isInteger(year)||year<2019||year>2100)
+   throw Error('Año de corte inválido para indicadores oficiales: '+expectedYear);
+ // Matriz por año: buscar el par INST AAAA / NPPF AAAA en lugar de 2026 fijo.
+ // El rango extendido permite matrices nuevas situadas debajo de las del año anterior.
+ // Se lee sólo A:AZ para evitar el exceso de formato (hasta 283 columnas) del origen.
+ const grid=XLSX.utils.sheet_to_json(sheet,{header:1,raw:true,defval:null,blankrows:true,range:'A1:AZ2500'});
+ const labelInst='INST'+year, labelNppf='NPPF'+year;
+ const matches=[];
+ for(let i=0;i<grid.length;i++){
+   const r=grid[i]||[];
+   if(Number(r[4])!==year)continue;
+   const col=r.findIndex((v,j)=>j>=7 && norm(v)===labelInst && norm(r[j+1])===labelNppf);
+   if(col>=0)matches.push({row:i,col});
+ }
+ if(matches.length!==1)
+   throw Error(matches.length===0
+     ? 'No se encontró matriz de indicadores '+year+' (INST '+year+' / NPPF '+year+') en 1.0 NPPF. Confirma que Pedro actualizó la matriz del nuevo año.'
+     : 'Se encontraron '+matches.length+' matrices de indicadores '+year+'. Revisar origen antes de importar.');
+ const mark=matches[0].row,totalCol=matches[0].col;
+ if(totalCol<7 || (totalCol-4)%3!==0 || totalCol>40)
+   throw Error('La estructura mensual de indicadores '+year+' cambió: revisa la posición del total anual.');
+ const monthHeaders=grid[mark+1]||[];const months=[];
+ for(let j=4;j<totalCol;j+=3){
+   const mm=MONTHS.indexOf(String(monthHeaders[j]??'').trim().toUpperCase());
+   if(mm<0 || mm!==months.length)
+     throw Error('Mes no reconocido o fuera de secuencia en la matriz '+year+' (columna '+(j+1)+').');
+   months.push({month:mm+1,col:j});
+ }
+ if(months.length===0)throw Error('No se reconocieron los meses en 1.0 NPPF para '+year+'.');
  const result=[];let region='';let foundNation=false;
  for(let i=mark+3;i<grid.length;i++){
   const r=grid[i]||[];
@@ -468,17 +491,17 @@ function buildIndicators(sheet){
   let level=null,district='';
   if(r[1]&&norm(r[1])!=='REGION')level=foundNation?'NACIONAL':'REGION';
   else if(r[3] && region){level='DISTRITO';district=trim(r[3]);}
-  else continue; // Omitir DIVISION: replica datos REGION y duplicaría totales.
+  else continue; // Omitir DIVISION: replica REGION y duplicaría totales.
   if(!level)continue;
   for(const def of months){
    const inst=number(r[def.col]),bad=number(r[def.col+1]),pct=number(r[def.col+2]);
    if(inst===null||bad===null||pct===null)continue;
    if(inst<0||bad<0||pct<0)throw Error('Indicadores inválidos en fila '+(i+1));
-   result.push([2026,def.month,level,level==='NACIONAL'?'':region,district,Math.round(inst),Math.round(bad),pct]);
+   result.push([year,def.month,level,level==='NACIONAL'?'':region,district,Math.round(inst),Math.round(bad),pct]);
   }
   if(foundNation)break;
  }
- if(!result.some(a=>a[2]==='REGION'&&norm(a[3])==='SUR'))throw Error('No se identificó Región SUR en indicadores 2026.');
+ if(!result.some(a=>a[2]==='REGION'&&norm(a[3])==='SUR'))throw Error('No se identificó Región SUR en indicadores '+year+'.');
  return result;
 }
 async function api(action,p){const res=await fetch(location.pathname+'?action='+encodeURIComponent(action),{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},body:JSON.stringify(p)});const t=await res.text();let v;try{v=JSON.parse(t);}catch{throw Error('Error del servidor (respuesta no JSON): '+t.slice(0,350));}if(!res.ok||!v.ok)throw Error(v.mensaje||'Fallo al importar');return v;}
@@ -505,7 +528,7 @@ $('file').addEventListener('change',async()=>{
       throw Error('No se pudo leer la hoja 2.0 DDBB NPPF QS. Hojas detectadas: '+wb.SheetNames.join(' | '));
   if(!indicatorName || !wb.Sheets[indicatorName])
       throw Error('No se pudo leer la hoja 1.0 NPPF. Hojas detectadas: '+wb.SheetNames.join(' | '));
-  official=buildIndicators(wb.Sheets[indicatorName]);
+  official=buildIndicators(wb.Sheets[indicatorName],Number(cutDate.slice(0,4)));
   msg('Validando cuentas y construyendo comparador diferencial…');await pulse();
   const raw=XLSX.utils.sheet_to_json(wb.Sheets[detailName],{header:1,defval:null,raw:true,blankrows:true});
    // Detectar fila de encabezados; el origen tiene 21 columnas con orden conocido.
@@ -584,7 +607,7 @@ $('start').addEventListener('click',async()=>{
    after=list.indices[list.indices.length-1];scanned+=list.indices.length;
    progress('Detalles diferenciales enviados',scanned,Math.max(scanned,info.detalles_necesarios));
   }
-  stage='Indicadores';msg('Sincronizando los indicadores oficiales de 2026…');
+  stage='Indicadores';msg('Sincronizando los indicadores oficiales de '+cutDate.slice(0,4)+'…');
   const up=await api('indicators',{carga_id:id,rows:official});
   stage='Publicación';msg('Validando y publicando el corte completo en MySQL…');
   const result=await api('publish',{carga_id:id});
