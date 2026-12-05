@@ -1,6 +1,6 @@
 <?php
 /**
- * TotalXpedient / TalIA - Ranking NPPF v1.2.21 (2026-12-01)
+ * TotalXpedient / TalIA - Ranking NPPF v1.2.22 (2026-12-05)
  * Ruta prevista: /plataforma/detalle/ranking_nppf.php
  * Dependencias: /plataforma/conexion.php, /plataforma/includes/motor_hc.php,
  *               /plataforma/includes/motor_nppf.php,
@@ -46,7 +46,8 @@
  *   incluyendo promociones de Coach a Líder con cambio de plaza/nómina.
  *   Si no hay responsable actual acreditado y la plaza histórica es VACANTE,
  *   muestra VACANTE; de lo contrario Por confirmar.
- *   Los resultados SIEMPRE conservan atribución a la plaza histórica.
+ *   Las cuentas SIEMPRE conservan atribución a la plaza histórica; para
+ *   consulta de responsabilidad vigente puede haber consolidación visual.
  * - Cambio de nómina/posición Coach: consolidación VISUAL de asientos de la
  *   misma persona con HC histórico + HIC; sin duplicar cuentas ni líderes.
  *   La atribución histórica por plaza/posición NO se modifica.
@@ -85,6 +86,9 @@
  * - v1.2.21: reglas canónicas residen exclusivamente en motor_nppf.php;
  *   carga de solo reglas, sin ejecutar el Index. Ciclo 01 / 28, apertura a
  *   día vencido y denominadores / jerarquía HC sin modificaciones.
+ * - v1.2.22: continuidad operativa certificada Coach→Líder entre plazas.
+ *   Consolida líder, coaches, vendedores y drill-down por identidad de plazas
+ *   sin mover ni reatribuir instalaciones originales ni cuentas.
  * - No modifica Motor HC, tablas NPPF ni fuente oficial del indicador mensual.
  */
 declare(strict_types=1);
@@ -601,7 +605,8 @@ function np_person_valid(?string $name): bool {
  * 3) promoción a una nueva plaza de líder de alguien que era coach de la
  *    plaza histórica vacante. Para la 3 se exige correspondencia unívoca de
  *    distrito, nombre histórico y nueva posición de líder en HC.
- * IMPORTANTE: solamente reemplaza la ETIQUETA de la plaza histórica.
+ * IMPORTANTE: este resolvedor solamente reemplaza ETIQUETAS.
+ * La integración del drill-down se realiza después de certificar las plazas.
  */
 function np_resolve_current_leader_names(array $historic, array $reference, array $hcRows, array $coaches): array {
     $display=[];
@@ -786,6 +791,180 @@ function np_current_operational_leaders(array $historic, array $hcRows, array $h
         $result[$lid]=$candidate ?? 'Por confirmar';
     }
     return $result;
+}
+
+/**
+ * Sucesión OPERATIVA validada entre dos plazas históricas de Líder.
+ * No es una nueva atribución: toda instalación permanece ligada a su plaza
+ * y a su identificador HC original hasta construir la vista de presentación.
+ * Evidencias simultáneas (NO basta igual nombre o distrito):
+ * - Nueva plaza existe en catálogo, tiene un titular único en la foto HC actual
+ *   y su función reporta a Dirección Distrital.
+ * - Ese titular está certificado como Coach histórico DE LA plaza anterior.
+ * - La plaza anterior NO tiene otro Líder vigente en esa misma foto.
+ * - Relación origen↔destino unívoca, sin cadenas/ciclos de promociones.
+ * Si una condición falta, NO consolida.
+ * @return array<string,string> plaza_histórica => plaza_líder_actual
+ */
+function np_verified_leader_successions(array $catalog, array $hcRows, array $historicCoaches): array {
+    $currentSeat=[]; $duplicates=[];
+    foreach($hcRows as $row){
+        $district=RankingAtribucionServiceV06::normalizarDistrito((string)($row['distrito']??''));
+        $position=trim((string)($row['id_posicion']??''));
+        if($district===null || $position==='')continue;
+        $seat=$district.'|'.$position;
+        if(isset($currentSeat[$seat])){$duplicates[$seat]=true;continue;}
+        $name=(string)($row['nombre_colaborador']??'');
+        $role=RankingAtribucionServiceV06::norm((string)($row['puesto_lr']??''));
+        $leaderRole=str_contains($role,'DIRECTOR DISTRITAL') || str_contains($role,'DIRECTORA DISTRITAL');
+        $currentSeat[$seat]=[
+            'nombre'=>$name,
+            'lider'=>$leaderRole && np_person_valid($name),
+        ];
+    }
+    $historicalCoaches=[];
+    foreach($historicCoaches as $coach){
+        $old=(string)($coach['lid']??'');
+        $district=np_district((string)($coach['distrito']??''));
+        $name=(string)($coach['nombre']??'');
+        if(!isset($catalog[$old]) || !np_person_valid($name) ||
+           $district!==np_district((string)($catalog[$old]['distrito']??'')))continue;
+        $historicalCoaches[$old][np_person_name_key($name)]=true;
+    }
+    $offers=[];
+    foreach($historicalCoaches as $old=>$people){
+        $district=np_district((string)($catalog[$old]['distrito']??''));
+        // Nunca asumir responsabilidad mientras otro titular siga vigente
+        // en la plaza histórica ni cuando esa foto tenga filas duplicadas.
+        if(isset($duplicates[$old]) || ($currentSeat[$old]['lider']??false))continue;
+        // Plaza anterior ocupada por OTRA persona en la foto actual: no asumir
+        // que su cartera fue transferida a la promoción (aunque cambió el rol).
+        if(isset($currentSeat[$old]) && np_person_valid((string)$currentSeat[$old]['nombre']))continue;
+        foreach($catalog as $new=>$record){
+            $new=(string)$new;
+            if($new===$old || isset($duplicates[$new]) ||
+                np_district((string)($record['distrito']??''))!==$district ||
+                !($currentSeat[$new]['lider']??false))continue;
+            $name=(string)$currentSeat[$new]['nombre'];
+            if(isset($people[np_person_name_key($name)]))$offers[$old][$new]=true;
+        }
+    }
+    $requestedBy=[];
+    foreach($offers as $old=>$targets){
+        if(count($targets)===1)$requestedBy[(string)array_key_first($targets)][]=$old;
+    }
+    $mapping=[];
+    foreach($offers as $old=>$targets){
+        if(count($targets)!==1)continue;
+        $new=(string)array_key_first($targets);
+        if(count($requestedBy[$new]??[])!==1)continue;
+        $mapping[$old]=$new;
+    }
+    // Evita que una plaza sea simultáneamente origen y destino de una cadena.
+    foreach($mapping as $old=>$new){
+        if(isset($mapping[$new]))unset($mapping[$old],$mapping[$new]);
+    }
+    return $mapping;
+}
+
+/**
+ * Reconstruye una VISTA (no las tablas ni el Motor) con clave del responsable
+ * actual. Suma cada score histórico UNA vez, tras resolver alias de coaches.
+ * El mismo Coach/puesto y vendedor pueden cruzar la promoción: sus métricas
+ * se suman y su detalle se une por cuenta, sin duplicar folios.
+ * @return array{scores:array,coaches:array,vendors:array,detail:array}
+ */
+function np_operational_presentation(
+    array $succession, array $catalog, array $historicCoaches, array $historicVendors,
+    array $historicScores, array $historicDetail, array $coachAliases
+): array {
+    if(!$succession)return [
+        'scores'=>$historicScores,'coaches'=>$historicCoaches,
+        'vendors'=>$historicVendors,'detail'=>$historicDetail,
+    ];
+    $scores=[];$coaches=[];$vendors=[];$detail=[];$coachSource=[];
+    foreach($catalog as $lid=>$_){
+        $target=(string)($succession[(string)$lid]??$lid);
+        $scores[$target]??=np_metrics();
+        np_merge_score($scores[$target],$historicScores[(string)$lid]??np_metrics());
+    }
+    // Índice sin cruzar prefijos de otras plazas de coach.
+    foreach($historicVendors as $vk=>$vendor){
+        $end=strrpos((string)$vk,'|');
+        if($end===false)continue;
+        $coachSource[substr((string)$vk,0,$end)][(string)$vk]=$vendor;
+    }
+    foreach($historicCoaches as $oldCoachKey=>$coach){
+        $oldCoachKey=(string)$oldCoachKey;
+        // Los alias antiguos YA están sumados en el representante de su líder.
+        // Reiterarlos duplicaría instalaciones y cuentas.
+        if(($coachAliases[$oldCoachKey]??$oldCoachKey)!==$oldCoachKey)continue;
+        $oldLeader=(string)($coach['lid']??'');
+        $targetLeader=(string)($succession[$oldLeader]??$oldLeader);
+        $coachPos=(string)($coach['id']??'');
+        if($targetLeader==='' || $coachPos==='')continue;
+        $newCoachKey=np_team_key($targetLeader,$coachPos);
+        if(!isset($coaches[$newCoachKey]) || $oldLeader===$targetLeader){
+            $coaches[$newCoachKey]=array_merge($coach,['lid'=>$targetLeader]);
+        }
+        $scores[$newCoachKey]??=np_metrics();
+        np_merge_score($scores[$newCoachKey],$historicScores[$oldCoachKey]??np_metrics());
+        foreach($coachSource[$oldCoachKey]??[] as $oldVendorKey=>$vendor){
+            $vendorId=(string)($vendor['id']??'');
+            if($vendorId==='')continue;
+            $newVendorKey=np_team_key($targetLeader,$coachPos,$vendorId);
+            if(!isset($vendors[$newVendorKey]) || $oldLeader===$targetLeader){
+                $vendors[$newVendorKey]=$vendor;
+            }
+            $scores[$newVendorKey]??=np_metrics();
+            np_merge_score($scores[$newVendorKey],$historicScores[$oldVendorKey]??np_metrics());
+            foreach($historicDetail[$oldVendorKey]??[] as $account=>$record){
+                if(isset($detail[$newVendorKey][$account])){
+                    throw new LogicException('Misma cuenta NPPF en dos plazas de la consolidación: '.$account);
+                }
+                $detail[$newVendorKey][$account]=$record;
+            }
+        }
+    }
+    // Cada responsable visible debe conciliar al nivel de sus coaches y cada
+    // coach al de vendedores: el drill-down no puede perder ni crear cuentas.
+    $coachesByLeader=[];$vendorsByCoach=[];
+    foreach($coaches as $ck=>$c){
+        $lid=(string)$c['lid'];
+        $coachesByLeader[$lid]??=np_metrics();
+        np_merge_score($coachesByLeader[$lid],$scores[$ck]??np_metrics());
+    }
+    foreach($vendors as $vk=>$v){
+        $cut=strrpos((string)$vk,'|');
+        if($cut===false)throw new LogicException('Clave vendedor inválida en vista NPPF.');
+        $ck=substr((string)$vk,0,$cut);
+        $vendorsByCoach[$ck]??=np_metrics();
+        np_merge_score($vendorsByCoach[$ck],$scores[$vk]??np_metrics());
+    }
+    foreach($catalog as $lid=>$_){
+        $lid=(string)$lid;
+        if(isset($succession[$lid]))continue;
+        // Guardar la jerarquía de todas las plazas, no sólo la fusionada,
+        // y detectar discrepancias en las 14 métricas antes de publicar el resultado.
+        if(($coachesByLeader[$lid]??np_metrics())!==($scores[$lid]??np_metrics())){
+            throw new LogicException('No concilian métricas líder/coaches en '.$lid);
+        }
+    }
+    foreach($coaches as $ck=>$_){
+        if(($vendorsByCoach[$ck]??np_metrics())!==($scores[$ck]??np_metrics())){
+            throw new LogicException('No concilian métricas coach/vendedores en '.$ck);
+        }
+    }
+    // El total regional certificado por líder es un invariante obligatorio.
+    $before=np_metrics();$after=np_metrics();
+    foreach($catalog as $lid=>$_)np_merge_score($before,$historicScores[(string)$lid]??np_metrics());
+    foreach($catalog as $lid=>$_){
+        $lid=(string)$lid;
+        if(isset($succession[$lid]))continue;
+        np_merge_score($after,$scores[$lid]??np_metrics());
+    }
+    if($before!==$after)throw new LogicException('Consolidación: cambió el total regional de métricas NPPF.');
+    return ['scores'=>$scores,'coaches'=>$coaches,'vendors'=>$vendors,'detail'=>$detail];
 }
 
 /** Nombre único para el tablero: responsable operativo, sin cambiar atribución histórica. */
@@ -1066,6 +1245,7 @@ $activationFrom=$activationAll?min($activationAll):$now;
 $activationTo=$activationAll?max($activationAll):$now;
 
 $catalog=[];$leaderDisplay=[];$operationalLeader=[];$operationalHcPhoto='';$coaches=[];$vendors=[];$matched=[];$scores=[];$raw=[];
+$leaderSuccession=[];$currentRows=[];
 $audit=['m4'=>[], 'm3'=>[], 'm2'=>[], 'm1'=>[]];
 $photo=null;$accountDetail=[];$continuity=['cuentas'=>[],'semanas'=>[]];
 if(!$errors){
@@ -1221,6 +1401,28 @@ if(!$errors){
             $coachId=substr($canonical,strlen($liderId)+1);
         }
     }
+    // Consolidación OPERATIVA para Ranking + drill-down, una vez finalizada
+    // la atribución HC y los alias HIC. No se reescriben las cuentas fuente.
+    if($currentRows){
+        $leaderSuccession=np_verified_leader_successions($catalog,$currentRows,$coaches);
+        if($leaderSuccession){
+            try {
+                $presentation=np_operational_presentation(
+                    $leaderSuccession,$catalog,$coaches,$vendors,$scores,$accountDetail,$coachAliases
+                );
+                $scores=$presentation['scores'];
+                $coaches=$presentation['coaches'];
+                $vendors=$presentation['vendors'];
+                $accountDetail=$presentation['detail'];
+                // Enlaces históricos siguen funcionando en el mismo árbol consolidado.
+                if(isset($leaderSuccession[$liderId]))$liderId=(string)$leaderSuccession[$liderId];
+            } catch(Throwable $presentationError) {
+                // Jamás ofrecer un consolidado parcialmente aplicado.
+                $leaderSuccession=[];
+                $warnings['consolidacion']='La consolidación operativa fue suspendida por una inconsistencia de datos; se conserva la vista histórica.';
+            }
+        }
+    }
     $continuityCount=count($continuity['cuentas']);
     $notCertified=count($audit['m4'])+count($audit['m3'])+count($audit['m2'])+count($audit['m1']);
     if($notCertified)$warnings['pendientes']="{$notCertified} cuentas NPPF en M4/M3/M2/M1 no pudieron asignarse de forma certificada a un líder; se muestran en auditoría, fuera de porcentajes.";
@@ -1241,7 +1443,10 @@ if(!$errors){
     $scopeRows=[];
     if($view==='lideres'){
         $viewLabel='Ranking NPPF · Líder';
-        foreach($catalog as $lid=>$l)$scopeRows[]=['key'=>$lid,'distrito'=>(string)$l['distrito'],'entidad'=>(string)($leaderVisible[(string)$lid]??'Por confirmar'),'lid'=>$lid,'co'=>'','v'=>''];
+        foreach($catalog as $lid=>$l){
+            if(isset($leaderSuccession[(string)$lid]))continue; // origen visible en líder vigente
+            $scopeRows[]=['key'=>$lid,'distrito'=>(string)$l['distrito'],'entidad'=>(string)($leaderVisible[(string)$lid]??'Por confirmar'),'lid'=>$lid,'co'=>'','v'=>''];
+        }
     }elseif($view==='ranking_coach'||$view==='coaches'){
         $viewLabel=$view==='ranking_coach'?'Ranking NPPF · Coach':'Coaches del Líder';
         if($view==='coaches'&&!isset($catalog[$liderId]))$errors[]='Líder no identificado en el catálogo HC.';
@@ -1490,7 +1695,7 @@ body.page-ranking .table-wrap:has(>#nppfTable){
  <div class="page-title">
   <h1>Ranking NPPF <span class="week-pill"><?=np_h($periodTitle)?></span></h1>
   <p>Escalera de cosechas M4 / M3 / M2 / M1 · <?=np_h($subtitleRange)?> · <?=np_h($roleNames[$rol]??$rol)?></p>
-  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación evaluada al <strong><?=np_h($eval)?></strong> · M1 desde corte mensual (Ciclo 01: fin de mes · Ciclo 28: día 28) · <strong>v1.2.21</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
+  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación evaluada al <strong><?=np_h($eval)?></strong> · M1 desde corte mensual (Ciclo 01: fin de mes · Ciclo 28: día 28) · <strong>v1.2.22</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
  </div>
  <div class="week-nav">
   <a class="week-btn <?=$periodo==='semanal'?'week-current':''?>" href="<?=np_h(np_q(['periodo'=>'semanal','view'=>'lideres','lider_id'=>null,'coach_pos'=>null,'folio'=>null]))?>">Semanal</a>
@@ -1555,8 +1760,12 @@ body.page-ranking .table-wrap:has(>#nppfTable){
  <?php if($view==='cuentas'):?><a class="level-action primary" href="<?=np_h($backVendors)?>">← Ver vendedores</a><?php endif;?>
  </div></div></section>
 <?php foreach($errors as $error):?><div class="nppf-panel nppf-alert" role="alert">⚠ <?=np_h($error)?></div><?php endforeach;?>
- <?php if(!$errors):?>
- <?php if($npDiagEnabled):?>
+  <?php if(!$errors):?>
+  <?php if($leaderSuccession && $view==='lideres'):?>
+  <p class="nppf-caption" title="Solo presentación: la plaza y los folios históricos permanecen intactos" style="margin:2px 0 12px">Responsabilidad operativa consolidada HC: <?=count($leaderSuccession)?> plaza(s) histórica(s) integrada(s) al responsable actual en líder, coaches, vendedores y cuentas. No implica que la persona actual haya gestionado personalmente las cosechas anteriores.</p>
+  <?php endif;?>
+  <?php if(isset($warnings['consolidacion'])):?><div class="nppf-panel nppf-alert" role="status"><?=np_h($warnings['consolidacion'])?></div><?php endif;?>
+  <?php if($npDiagEnabled):?>
  <section class="nppf-panel" style="margin-bottom:14px;border:2px solid #9c72ce;background:#faf7ff;">
   <h2 style="font-size:16px;margin:0 0 5px">Diagnóstico HC · Villahermosa · M1 Preventivo</h2>
   <p class="nppf-caption">Sólo lectura · Visible para Administrador / Director Regional con <code>diag_hc=1</code>. No altera el Ranking ni la certificación.</p>
