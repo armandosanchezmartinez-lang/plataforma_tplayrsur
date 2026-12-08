@@ -1,11 +1,16 @@
 <?php
 /**
- * TalIA / TotalXpedient · RANKING COMERCIAL v0.1.4 · PRODUCCIÓN
+ * TalIA / TotalXpedient · RANKING COMERCIAL v0.1.5 · COMPATIBILIDAD MOTOR COMERCIAL
  * ============================================================================
  * Ubicación: /plataforma/detalle/ranking_comercial.php
  * Dependencias: /plataforma/includes/motor_hc.php (PRODUCCIÓN v0.6.8)
- *               /plataforma/includes/motor_comercial.php (v0.2.1)
+ *               /plataforma/includes/motor_comercial.php (v0.2.1 / v0.2.3 / v0.2.4)
  * Escritura en BD: ninguna. Consume únicamente vistas y motores de lectura.
+ *
+ * CAMBIO v0.1.5 (08-DIC-2026)
+ * - Autoriza Motor Comercial 0.2.4-salida-mix-canonica de produccion.
+ * - resumirVendedores conserva su contrato; no cambia formulas ni atribucion.
+ * - No modifica motor_comercial.php ni motor_hc.php.
  *
  * OBJETIVO
  * - Ranking comercial semanal y mensual para los niveles líder, coach y
@@ -2710,7 +2715,7 @@ if ($view !== 'ventas') {
         $rank05_estado='CERTIFICADO_HC|'.count($resBase05['cuentas']).'|'.count($resActual05['cuentas']);
         $rank05_auditoria=['base'=>$resBase05['conciliacion_comercial'],'actual'=>$resActual05['conciliacion_comercial']];
         /*
-         * MOTOR COMERCIAL v0.2.1: ENRIQUECIMIENTO, NO REATRIBUCIÓN.
+         * MOTOR COMERCIAL: ENRIQUECIMIENTO, NO REATRIBUCIÓN.
          * Nunca modifica $resBase05/$resActual05 ni Motor HC. En caso de error
          * mantiene íntegro el ranking de instalaciones y muestra advertencia.
          */
@@ -2721,11 +2726,12 @@ if ($view !== 'ventas') {
                 // El universo HC multicanal exige el clasificador comercial homólogo.
                 // La incidencia solo desactiva el enriquecimiento, nunca las INS HC.
                 // Compatibilidad explícita para despliegue y reversión segura:
-                // v0.2.1 anterior y v0.2.3 integrado (ARPU Precio Pronto Pago + Velocidad).
+                // v0.2.1 anterior, v0.2.3 integrado y v0.2.4 salida Mix canonica.
                 // No modifica los eventos HC ni la atribución de instalaciones.
                 $versionesComercialesCompatibles05 = [
                     '0.2.1-all-channels',
                     '0.2.3-integracion-arpu-ppp-velocidad',
+                    '0.2.4-salida-mix-canonica',
                 ];
                 if (!in_array(MotorComercial::VERSION, $versionesComercialesCompatibles05, true)) {
                     throw new RuntimeException(
