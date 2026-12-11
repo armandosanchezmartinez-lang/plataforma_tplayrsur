@@ -1,6 +1,6 @@
 <?php
 /**
- * TOTALXPEDIENT · MOTOR NPPF / REGLAS CANÓNICAS · v1.2.0 STAGING · 08-dic-2026
+ * TOTALXPEDIENT · MOTOR NPPF / REGLAS CANÓNICAS · v1.2.1 STAGING · 11-dic-2026
  * Ubicación STAGING: /plataforma/includes/motor_nppf_STAGING.php
  * Copia de prueba. No debe sobrescribir el motor de producción.
  *
@@ -23,6 +23,7 @@
  * sigue usándose SOLO para navegación / selección de cosechas.
  * Solo M1 puede ser PREVENTIVO; M2/M3/M4 representan primera factura
  * todavía impagada. Reversos se incluyen conforme a la fuente.
+ * Días vs vencimiento = HOY - fin precio lista; cálculo canónico reutilizable.
  * Porcentajes = cuentas NPPF confirmadas / instalaciones de su cohorte;
  * PREVENTIVO excluido del porcentaje confirmado. HC continúa siendo su motor
  * de certificación jerárquica, sin modificaciones ni escrituras a tablas.
@@ -30,7 +31,7 @@
 
 if (!class_exists('NppfReglasCanonicas', false)) {
 final class NppfReglasCanonicas {
-    public const VERSION = '1.2.0';
+    public const VERSION = '1.2.1';
     private const ZONA = 'America/Merida';
 
     private static function fecha(string $date): DateTimeImmutable {
@@ -97,6 +98,18 @@ final class NppfReglasCanonicas {
 
     public static function finPrecioLista(string $fechaInstalacion): string {
         return self::primeraFactura($fechaInstalacion)['fin_precio_lista'];
+    }
+
+    /**
+     * Días calendario contra el fin de precio de lista (regla COMERCIAL).
+     * Negativo: faltan días para vencer; cero: vence hoy; positivo: vencido.
+     * Fecha de evaluación = HOY (America/Merida), no fecha operativa AYER.
+     * La fecha de instalación es la única entrada para derivar el vencimiento.
+     */
+    public static function diasVsFinPrecioLista(string $fechaInstalacion, string $fechaEvaluacion): int {
+        $fin = self::fecha(self::finPrecioLista($fechaInstalacion));
+        $hoy = self::fecha($fechaEvaluacion);
+        return (int)$fin->diff($hoy)->format('%r%a');
     }
 
     /** Sólo M1 preventiva si HOY es anterior a fin precio lista; al vencer pasa a M1. */

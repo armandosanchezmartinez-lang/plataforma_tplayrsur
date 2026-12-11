@@ -1,6 +1,6 @@
 <?php
 /**
- * TotalXpedient / TalIA - Ranking NPPF v1.2.23 STAGING (2026-12-08)
+ * TotalXpedient / TalIA - Ranking NPPF v1.2.24 STAGING (2026-12-11)
  * Ruta STAGING: /plataforma/detalle/ranking_nppf_STAGING.php
  * Dependencias: /plataforma/conexion.php, /plataforma/includes/motor_hc.php,
  *               /plataforma/includes/motor_nppf_STAGING.php,
@@ -88,6 +88,7 @@
  * - v1.2.22: continuidad operativa certificada Coach→Líder entre plazas.
  *   Consolida líder, coaches, vendedores y drill-down por identidad de plazas
  *   sin mover ni reatribuir instalaciones originales ni cuentas.
+ * - v1.2.24 STAGING: días vs vencimiento calculados en motor canónico.
  * - v1.2.23 STAGING: evaluación NPPF a HOY por fin precio de lista;
  *   navegación continúa a AYER; atraso usa HOY - fin precio lista.
  * - No modifica Motor HC, tablas NPPF ni fuente oficial del indicador mensual.
@@ -123,9 +124,6 @@ function np_num($n): string { return number_format((int)$n, 0, '.', ','); }
 function np_mxn(int $cents): string { return '$'.number_format($cents/100,2,'.',','); }
 function np_arpu_mxn(int $cents, int $valid): string {
     return $valid>0 ? np_mxn((int)round($cents/$valid)) : '—';
-}
-function np_days_from_due(string $due, string $today): int {
-    return (int)np_date($due)->diff(np_date($today))->format('%r%a');
 }
 function np_pct(?float $v): string { return $v===null ? '—' : number_format($v, 1, '.', ',').'%'; }
 function np_rate(int $num, int $den): ?float { return NppfReglasCanonicas::tasa($num,$den); }
@@ -1336,7 +1334,7 @@ if(!$errors){
         $r['_cohort']=$cohort;
         $r['_class']=NppfReglasCanonicas::clasificar($date,$evalNppf,$cohort);
         $r['_reverso']=strtoupper(trim((string)$r['tipo']))==='REVERSO';
-        $r['_atraso_fin_precio']=np_days_from_due($priceListEnd,$evalNppf);
+        $r['_atraso_fin_precio']=NppfReglasCanonicas::diasVsFinPrecioLista($date,$evalNppf);
         $raw[$cohort][$key]=$r;
     }
     $s->close();
@@ -1693,12 +1691,12 @@ body.page-ranking .table-wrap:has(>#nppfTable){
 <body class="page-ranking">
 <?php $current_page='ranking'; include __DIR__.'/../includes/sidebar.php'; ?>
 <main class="main">
- <div role="status" style="border:1px solid #d5b2ed;background:#f5ebff;color:#5d2688;border-radius:11px;padding:10px 15px;margin:0 0 14px;font-weight:800;font-size:13px;">AMBIENTE STAGING NPPF · v1.2.23 · VISTA DE PRUEBAS · DATOS COMPARTIDOS CON PRODUCCIÓN · Motor v1.2.0 STAGING</div>
+ <div role="status" style="border:1px solid #d5b2ed;background:#f5ebff;color:#5d2688;border-radius:11px;padding:10px 15px;margin:0 0 14px;font-weight:800;font-size:13px;">AMBIENTE STAGING NPPF · v1.2.24 · VISTA DE PRUEBAS · DATOS COMPARTIDOS CON PRODUCCIÓN · Motor v1.2.1 STAGING</div>
 <section class="topbar">
  <div class="page-title">
   <h1>Ranking NPPF <span class="week-pill"><?=np_h($periodTitle)?></span></h1>
   <p>Escalera de cosechas M4 / M3 / M2 / M1 · <?=np_h($subtitleRange)?> · <?=np_h($roleNames[$rol]??$rol)?></p>
-  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación NPPF al <strong><?=np_h($evalNppf)?></strong> · Cosechas hasta <strong><?=np_h($eval)?></strong> · Preventivo M1 hasta fin precio lista · Ciclo 28: corte día 27 · <strong>v1.2.23</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
+  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación NPPF al <strong><?=np_h($evalNppf)?></strong> · Cosechas hasta <strong><?=np_h($eval)?></strong> · Preventivo M1 hasta fin precio lista · Ciclo 28: corte día 27 · <strong>v1.2.24</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
  </div>
  <div class="week-nav">
   <a class="week-btn <?=$periodo==='semanal'?'week-current':''?>" href="<?=np_h(np_q(['periodo'=>'semanal','view'=>'lideres','lider_id'=>null,'coach_pos'=>null,'folio'=>null]))?>">Semanal</a>
