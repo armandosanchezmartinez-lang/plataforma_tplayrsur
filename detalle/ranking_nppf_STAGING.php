@@ -1,6 +1,6 @@
 <?php
 /**
- * TotalXpedient / TalIA - Ranking NPPF v1.2.24 STAGING (2026-12-11)
+ * TotalXpedient / TalIA - Ranking NPPF v1.2.25 STAGING (2026-12-11)
  * Ruta STAGING: /plataforma/detalle/ranking_nppf_STAGING.php
  * Dependencias: /plataforma/conexion.php, /plataforma/includes/motor_hc.php,
  *               /plataforma/includes/motor_nppf_STAGING.php,
@@ -33,11 +33,12 @@
  * - Renta NPPF en riesgo: suma de MONTO_FACTURA positivo en cuentas certificadas;
  *   es una aproximación comercial, no cancelaciones confirmadas ni MRR auditado.
  * - Gráfica: barras por cosecha y tasa NPPF de esa misma cosecha, NO CHURN real.
- * - Consolidado M4–M1: total de instalaciones y total de cuentas pendientes
- *   NO incluye M1 Preventivo en numerador.
- *   % M4–M1 = 100 × (# NPPF M4–M1 / INS M4–M1).
+ * - Consolidado M4–M2: M4+M3+M2 (visión comercial para bono); excluye M1.
+ *   % NPPF M4–M2 = 100 × (# NPPF M4–M2 / INS M4–M2).
  *   Tasa consolidada ponderada por instalaciones, NO suma de porcentajes.
- * - Ranking: menor a mayor % NPPF M4–M1; sin instalaciones al final.
+ * - M1 independiente (visión comercial para comisión): INS M1, NPPF M1,
+ *   % M1, # M1 Preventivo y % M1 Preventivo. Preventivo NO suma a NPPF.
+ * - Ranking: menor a mayor % NPPF M4–M2; sin instalaciones al final.
  * - Detalle: M1 Preventivo primero; después M1, M2, M3 y M4.
  * - Nombre líder actual: plaza vigente, superior reportado o promoción de coach
  *   a nueva plaza con evidencia unívoca HC. Nunca reescribe cuentas históricas.
@@ -89,6 +90,8 @@
  *   Consolida líder, coaches, vendedores y drill-down por identidad de plazas
  *   sin mover ni reatribuir instalaciones originales ni cuentas.
  * - v1.2.24 STAGING: días vs vencimiento calculados en motor canónico.
+ * - v1.2.25 STAGING: columnas y clasificación M4–M2 (bono); M1 separado
+ *   (comisión y Preventivo), incluyendo ordenamiento, totales y filtros.
  * - v1.2.23 STAGING: evaluación NPPF a HOY por fin precio de lista;
  *   navegación continúa a AYER; atraso usa HOY - fin precio lista.
  * - No modifica Motor HC, tablas NPPF ni fuente oficial del indicador mensual.
@@ -127,11 +130,12 @@ function np_arpu_mxn(int $cents, int $valid): string {
 }
 function np_pct(?float $v): string { return $v===null ? '—' : number_format($v, 1, '.', ',').'%'; }
 function np_rate(int $num, int $den): ?float { return NppfReglasCanonicas::tasa($num,$den); }
-/** Tasa NPPF consolidada de cuatro cosechas. Preventivo M1 excluido. */
-function np_consolidated_rate(array $m): ?float {
+/** Tasa consolidada M4–M2 (bono comercial), ponderada por instalaciones.
+ *  M1 y M1 Preventivo se muestran de manera independiente. */
+function np_consolidated_rate_m4_m2(array $m): ?float {
     $ins = 0;
     $nppf = 0;
-    foreach ([4,3,2,1] as $month) {
+    foreach ([4,3,2] as $month) {
         $ins += (int)($m['ins_m'.$month] ?? 0);
         $nppf += (int)($m['nppf_m'.$month] ?? 0);
     }
@@ -1484,19 +1488,19 @@ if(!$errors){
         $row['antiguedad']=np_age_fmt($row['antiguedad_meses']);
         foreach([4,3,2,1] as $m)$row['pct_m'.$m]=np_rate($row['nppf_m'.$m],$row['ins_m'.$m]);
         $row['pct_prevent_m1']=np_rate($row['prevent_m1'],$row['ins_m1']);
-        $row['ins_m4_m1']=array_sum(array_map(static fn($m)=>(int)$row['ins_m'.$m], [4,3,2,1]));
-        $row['nppf_m4_m1']=array_sum(array_map(static fn($m)=>(int)$row['nppf_m'.$m], [4,3,2,1]));
-        $row['pct_m4_m1']=np_consolidated_rate($row);
+        $row['ins_m4_m2']=array_sum(array_map(static fn($m)=>(int)$row['ins_m'.$m], [4,3,2]));
+        $row['nppf_m4_m2']=array_sum(array_map(static fn($m)=>(int)$row['nppf_m'.$m], [4,3,2]));
+        $row['pct_m4_m2']=np_consolidated_rate_m4_m2($row);
         $rows[]=$row;
     }
-    // Ranking default: menor a mayor TASA NPPF M4–M1.
+    // Ranking default: menor a mayor TASA NPPF M4–M2 (alineación bono).
     // Los casos sin ninguna cohorte con instalaciones quedan al final.
     usort($rows,static function($a,$b){
-        $pa=$a['pct_m4_m1']; $pb=$b['pct_m4_m1'];
+        $pa=$a['pct_m4_m2']; $pb=$b['pct_m4_m2'];
         if($pa===null && $pb!==null)return 1;
         if($pb===null && $pa!==null)return -1;
         if($pa!==null && $pb!==null && $pa!==$pb)return $pa<=>$pb;
-        if($a['nppf_m4_m1']!==$b['nppf_m4_m1'])return $a['nppf_m4_m1']<=>$b['nppf_m4_m1'];
+        if($a['nppf_m4_m2']!==$b['nppf_m4_m2'])return $a['nppf_m4_m2']<=>$b['nppf_m4_m2'];
         return strcmp($a['entidad'],$b['entidad']);
     });
     if($view==='cuentas'&&$scopeRows){
@@ -1537,7 +1541,7 @@ $roleNames=['admin'=>'Administrador','director_regional'=>'Director Regional','d
 ?>
 <!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>STAGING · Ranking NPPF — TotalXpedient</title>
+<title>STAGING · Ranking NPPF M4–M2 — TotalXpedient</title>
 <link rel="stylesheet" href="../assets/css/xpedient-v2.css?v=164">
 <style>
 body.page-ranking .nppf-caption{font-size:12px;color:#65708a;line-height:1.6}
@@ -1578,10 +1582,10 @@ body.page-ranking .nppf-cohort-sub{display:block;font-size:10px;font-weight:500;
 body.page-ranking .nppf-table .nppf-group.nppf-stair{background:#f3eaff;color:#572688}
 
 
-/* v1.2.2: 21 columnas = 4 identificación + 5 cosecha + 10 NPPF + 2 preventivo. */
+/* v1.2.25: 21 columnas = 4 identidad + 4 INS M4–M2 + 4 # NPPF + 4 % NPPF + 5 M1. */
 body.page-ranking #nppfTable{
   width:100% !important;
-  min-width:2010px;
+  min-width:2024px;
   table-layout:fixed !important;
   border-collapse:collapse;
 }
@@ -1636,11 +1640,18 @@ body.page-ranking #nppfTable tbody td.nppf-entity{
   overflow-wrap:break-word;
   line-height:1.35;
 }
-body.page-ranking #nppfTable tbody td:nth-child(5),
-body.page-ranking #nppfTable tbody td:nth-child(10),
-body.page-ranking #nppfTable tbody td:nth-child(20),
-body.page-ranking #nppfTable thead tr:nth-child(2) th:nth-child(6),
-body.page-ranking #nppfTable thead tr:nth-child(2) th:nth-child(16){
+body.page-ranking #nppfTable tbody tr.data-row td:nth-child(5),
+body.page-ranking #nppfTable tbody tr.data-row td:nth-child(9),
+body.page-ranking #nppfTable tbody tr.data-row td:nth-child(13),
+body.page-ranking #nppfTable tbody tr.data-row td:nth-child(17),
+body.page-ranking #nppfTable tbody tr#totalRow td:nth-child(3),
+body.page-ranking #nppfTable tbody tr#totalRow td:nth-child(7),
+body.page-ranking #nppfTable tbody tr#totalRow td:nth-child(11),
+body.page-ranking #nppfTable tbody tr#totalRow td:nth-child(15),
+body.page-ranking #nppfTable thead tr:nth-child(2) th:nth-child(1),
+body.page-ranking #nppfTable thead tr:nth-child(2) th:nth-child(5),
+body.page-ranking #nppfTable thead tr:nth-child(2) th:nth-child(9),
+body.page-ranking #nppfTable thead tr:nth-child(2) th:nth-child(13){
   border-left:2px solid #dfe3f0;
 }
 body.page-ranking #nppfTable tbody #totalRow td{
@@ -1691,12 +1702,12 @@ body.page-ranking .table-wrap:has(>#nppfTable){
 <body class="page-ranking">
 <?php $current_page='ranking'; include __DIR__.'/../includes/sidebar.php'; ?>
 <main class="main">
- <div role="status" style="border:1px solid #d5b2ed;background:#f5ebff;color:#5d2688;border-radius:11px;padding:10px 15px;margin:0 0 14px;font-weight:800;font-size:13px;">AMBIENTE STAGING NPPF · v1.2.24 · VISTA DE PRUEBAS · DATOS COMPARTIDOS CON PRODUCCIÓN · Motor v1.2.1 STAGING</div>
+ <div role="status" style="border:1px solid #d5b2ed;background:#f5ebff;color:#5d2688;border-radius:11px;padding:10px 15px;margin:0 0 14px;font-weight:800;font-size:13px;">AMBIENTE STAGING NPPF · v1.2.25 · VISTA DE PRUEBAS · DATOS COMPARTIDOS CON PRODUCCIÓN · Motor v1.2.1 STAGING</div>
 <section class="topbar">
  <div class="page-title">
   <h1>Ranking NPPF <span class="week-pill"><?=np_h($periodTitle)?></span></h1>
   <p>Escalera de cosechas M4 / M3 / M2 / M1 · <?=np_h($subtitleRange)?> · <?=np_h($roleNames[$rol]??$rol)?></p>
-  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación NPPF al <strong><?=np_h($evalNppf)?></strong> · Cosechas hasta <strong><?=np_h($eval)?></strong> · Preventivo M1 hasta fin precio lista · Ciclo 28: corte día 27 · <strong>v1.2.24</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
+  <p class="nppf-caption">Pendientes según archivo del <strong><?=np_h($corte)?></strong> · Clasificación NPPF al <strong><?=np_h($evalNppf)?></strong> · Cosechas hasta <strong><?=np_h($eval)?></strong> · Bono M4–M2 · Comisión M1 · Preventivo M1 hasta fin precio lista · Ciclo 28: corte día 27 · <strong>v1.2.25</strong><?php if(($continuityCount??0)>0):?> · <span title="Recuperación excepcional NPPF: HC/HIC + foto anterior y posterior, sin cambiar Motor HC">Continuidad HC: <?=np_num($continuityCount)?> instalaciones</span><?php endif;?></p>
  </div>
  <div class="week-nav">
   <a class="week-btn <?=$periodo==='semanal'?'week-current':''?>" href="<?=np_h(np_q(['periodo'=>'semanal','view'=>'lideres','lider_id'=>null,'coach_pos'=>null,'folio'=>null]))?>">Semanal</a>
@@ -1812,33 +1823,34 @@ body.page-ranking .table-wrap:has(>#nppfTable){
 <div class="table-wrap"><table class="nppf-table" id="nppfTable">
 <colgroup>
  <col class="np-rank"><col class="np-district"><col class="np-name"><col class="np-age">
- <col class="np-ins"><col class="np-ins"><col class="np-ins"><col class="np-ins"><col class="np-ins-total">
- <col class="np-quantity"><col class="np-quantity"><col class="np-quantity"><col class="np-quantity"><col class="np-quantity-total">
- <col class="np-percent"><col class="np-percent"><col class="np-percent"><col class="np-percent"><col class="np-percent-total">
- <col class="np-prevent-quantity"><col class="np-prevent-percent">
+ <col class="np-ins"><col class="np-ins"><col class="np-ins"><col class="np-ins-total">
+ <col class="np-quantity"><col class="np-quantity"><col class="np-quantity"><col class="np-quantity-total">
+ <col class="np-percent"><col class="np-percent"><col class="np-percent"><col class="np-percent-total">
+ <col class="np-ins"><col class="np-quantity"><col class="np-percent"><col class="np-prevent-quantity"><col class="np-prevent-percent">
 </colgroup><thead>
 <tr><th rowspan="2" class="center">#</th><th rowspan="2">Distrito</th><th rowspan="2" title="En Ranking Líder: responsable operativo actual identificado desde HC; resultados conservan su atribución histórica"><?=($view==='lideres')?'Líder':($view==='vendedores'?'Vendedor':'Coach')?></th><th rowspan="2" class="center nppf-sort" data-key="antiguedad_meses">Antigüedad<br>prom. equipo ↕</th>
- <th colspan="5" class="nppf-group ins">COSECHA · INSTALACIONES</th>
- <th colspan="10" class="nppf-group nppf-stair">NPPF</th>
- <th colspan="2" class="nppf-group prevent">NPPF M1 PREVENTIVO</th></tr>
+ <th colspan="4" class="nppf-group ins" title="Instalaciones M4–M2: referencia comercial del bono">COSECHA · INSTALACIONES M4–M2</th>
+ <th colspan="4" class="nppf-group nppf-stair" title="Cuentas NPPF M4–M2: referencia comercial del bono">NPPF · CUENTAS M4–M2</th>
+ <th colspan="4" class="nppf-group nppf-stair" title="Porcentaje NPPF M4–M2: referencia comercial del bono">NPPF · ÍNDICE M4–M2</th>
+ <th colspan="5" class="nppf-group prevent" title="M1 confirmado y preventivo: referencia comercial de comisión">NPPF M1 PREVENTIVO</th></tr>
 <tr>
  <th class="num nppf-sort" data-key="ins_m4">INS M4 ↕<span class="nppf-cohort-sub"><?=np_h($cohortLabels['m4'])?></span></th>
  <th class="num nppf-sort" data-key="ins_m3">INS M3 ↕<span class="nppf-cohort-sub"><?=np_h($cohortLabels['m3'])?></span></th>
  <th class="num nppf-sort" data-key="ins_m2">INS M2 ↕<span class="nppf-cohort-sub"><?=np_h($cohortLabels['m2'])?></span></th>
- <th class="num nppf-sort" data-key="ins_m1">INS M1 ↕<span class="nppf-cohort-sub"><?=np_h($cohortLabels['m1'])?></span></th>
- <th class="num nppf-sort nppf-consolidated" data-key="ins_m4_m1">INS M4–M1 ↕</th>
+ <th class="num nppf-sort nppf-consolidated" data-key="ins_m4_m2">INS M4–M2 ↕</th>
  <th class="num nppf-sort" data-key="nppf_m4"># M4 ↕</th>
  <th class="num nppf-sort" data-key="nppf_m3"># M3 ↕</th>
  <th class="num nppf-sort" data-key="nppf_m2"># M2 ↕</th>
- <th class="num nppf-sort" data-key="nppf_m1"># M1 ↕</th>
- <th class="num nppf-sort nppf-consolidated" data-key="nppf_m4_m1"># NPPF M4–M1 ↕</th>
+ <th class="num nppf-sort nppf-consolidated" data-key="nppf_m4_m2"># NPPF M4–M2 ↕</th>
  <th class="center nppf-sort" data-key="pct_m4">% M4 ↕</th>
  <th class="center nppf-sort" data-key="pct_m3">% M3 ↕</th>
  <th class="center nppf-sort" data-key="pct_m2">% M2 ↕</th>
+ <th class="center nppf-sort nppf-consolidated" data-key="pct_m4_m2" title="NPPF M4–M2 ÷ INS M4–M2 × 100">% NPPF M4–M2 ↑</th>
+ <th class="num nppf-sort" data-key="ins_m1">INS M1 ↕<span class="nppf-cohort-sub"><?=np_h($cohortLabels['m1'])?></span></th>
+ <th class="num nppf-sort" data-key="nppf_m1"># M1 ↕</th>
  <th class="center nppf-sort" data-key="pct_m1">% M1 ↕</th>
- <th class="center nppf-sort nppf-consolidated" data-key="pct_m4_m1" title="NPPF M4–M1 ÷ INS M4–M1 × 100">% NPPF M4–M1 ↑</th>
- <th class="num nppf-sort" data-key="prevent_m1"># M1 Prev. ↕</th>
- <th class="center nppf-sort" data-key="pct_prevent_m1">% M1 Prev. ↕</th>
+ <th class="num nppf-sort" data-key="prevent_m1"># M1 PREVENTIVO ↕</th>
+ <th class="center nppf-sort" data-key="pct_prevent_m1">% M1 PREVENTIVO ↕</th>
 </tr></thead><tbody>
 <?php foreach($rows as $i=>$r):
  $href=$view==='lideres'?np_q(['view'=>'coaches','lider_id'=>$r['lid'],'coach_pos'=>null,'folio'=>null])
@@ -1846,34 +1858,36 @@ body.page-ranking .table-wrap:has(>#nppfTable){
  $dataset=['ins_m4'=>$r['ins_m4'],'ins_m3'=>$r['ins_m3'],'ins_m2'=>$r['ins_m2'],'ins_m1'=>$r['ins_m1'],
    'nppf_m4'=>$r['nppf_m4'],'nppf_m3'=>$r['nppf_m3'],'nppf_m2'=>$r['nppf_m2'],'nppf_m1'=>$r['nppf_m1'],
    'pct_m4'=>$r['pct_m4']??-1,'pct_m3'=>$r['pct_m3']??-1,'pct_m2'=>$r['pct_m2']??-1,'pct_m1'=>$r['pct_m1']??-1,
-   'ins_m4_m1'=>$r['ins_m4_m1'],'nppf_m4_m1'=>$r['nppf_m4_m1'],'pct_m4_m1'=>$r['pct_m4_m1']??-1,
+   'ins_m4_m2'=>$r['ins_m4_m2'],'nppf_m4_m2'=>$r['nppf_m4_m2'],'pct_m4_m2'=>$r['pct_m4_m2']??-1,
    'prevent_m1'=>$r['prevent_m1'],'pct_prevent_m1'=>$r['pct_prevent_m1']??-1,
    'antiguedad_meses'=>$r['antiguedad_meses']??-1,'reverso'=>$r['reverso'],
    'factura_nppf_centavos'=>$r['factura_nppf_centavos'],'factura_nppf_validas'=>$r['factura_nppf_validas'],
    'factura_prevent_centavos'=>$r['factura_prevent_centavos']];
 ?><tr class="nppf-row data-row" tabindex="0" data-district="<?=np_h($r['distrito'])?>" data-href="<?=np_h($href)?>" <?php foreach($dataset as $k=>$v)echo ' data-'.str_replace('_','-', $k).'="'.np_h($v).'"';?> >
 <td class="center rank"><?=$i+1?></td><td><?=np_h($r['distrito'])?></td><td class="nppf-entity" <?php if($view==='lideres'):?>title="<?=np_h($r['entidad']==='VACANTE'?'Plaza histórica vacante, sin titular vigente confirmado':($r['entidad']==='Por confirmar'?'No se encontró un responsable operativo actual inequívoco':'Responsable operativo identificado en HC vigente '.($operationalHcPhoto?:'sin semana identificada').'; cosechas conservan su atribución histórica'))?>"<?php endif;?>><?=np_h($r['entidad'])?></td><td class="center"><?=np_h($r['antiguedad'])?></td>
-<td class="num"><?=np_num($r['ins_m4'])?></td><td class="num"><?=np_num($r['ins_m3'])?></td><td class="num"><?=np_num($r['ins_m2'])?></td><td class="num"><?=np_num($r['ins_m1'])?></td>
-<td class="num nppf-consolidated"><?=np_num($r['ins_m4_m1'])?></td>
-<td class="num"><?=np_num($r['nppf_m4'])?></td><td class="num"><?=np_num($r['nppf_m3'])?></td><td class="num"><?=np_num($r['nppf_m2'])?></td><td class="num"><?=np_num($r['nppf_m1'])?></td>
-<td class="num nppf-consolidated"><?=np_num($r['nppf_m4_m1'])?></td>
+<td class="num"><?=np_num($r['ins_m4'])?></td><td class="num"><?=np_num($r['ins_m3'])?></td><td class="num"><?=np_num($r['ins_m2'])?></td>
+<td class="num nppf-consolidated"><?=np_num($r['ins_m4_m2'])?></td>
+<td class="num"><?=np_num($r['nppf_m4'])?></td><td class="num"><?=np_num($r['nppf_m3'])?></td><td class="num"><?=np_num($r['nppf_m2'])?></td>
+<td class="num nppf-consolidated"><?=np_num($r['nppf_m4_m2'])?></td>
 <td class="center"><span class="nppf-pill <?=np_pct_class($r['pct_m4'])?>"><?=np_pct($r['pct_m4'])?></span></td>
 <td class="center"><span class="nppf-pill <?=np_pct_class($r['pct_m3'])?>"><?=np_pct($r['pct_m3'])?></span></td>
 <td class="center"><span class="nppf-pill <?=np_pct_class($r['pct_m2'])?>"><?=np_pct($r['pct_m2'])?></span></td>
+<td class="center nppf-consolidated"><span class="nppf-total-emphasis <?=np_pct_class($r['pct_m4_m2'])?>" title="NPPF M4–M2 ÷ INS M4–M2 × 100"><?=np_pct($r['pct_m4_m2'])?></span></td>
+<td class="num"><?=np_num($r['ins_m1'])?></td><td class="num"><?=np_num($r['nppf_m1'])?></td>
 <td class="center"><span class="nppf-pill <?=np_pct_class($r['pct_m1'])?>"><?=np_pct($r['pct_m1'])?></span></td>
-<td class="center nppf-consolidated"><span class="nppf-total-emphasis <?=np_pct_class($r['pct_m4_m1'])?>" title="NPPF M4–M1 ÷ INS M4–M1 × 100"><?=np_pct($r['pct_m4_m1'])?></span></td>
 <td class="num"><?=np_num($r['prevent_m1'])?></td><td class="center"><span class="nppf-pill <?=np_pct_class($r['pct_prevent_m1'])?>"><?=np_pct($r['pct_prevent_m1'])?></span></td></tr>
 <?php endforeach;?>
 <tr class="total-row" id="totalRow"><td colspan="3"><strong><?=($continuityCount??0)>0?'TOTAL HC + CONTINUIDAD':'TOTAL CERTIFICADO'?></strong></td><td class="center">—</td>
-<td class="num" id="tInsM4"><?=np_num($tot['ins_m4'])?></td><td class="num" id="tInsM3"><?=np_num($tot['ins_m3'])?></td><td class="num" id="tInsM2"><?=np_num($tot['ins_m2'])?></td><td class="num" id="tInsM1"><?=np_num($tot['ins_m1'])?></td>
-<td class="num nppf-consolidated" id="tInsM4M1"><?=np_num($tot['ins_m4']+$tot['ins_m3']+$tot['ins_m2']+$tot['ins_m1'])?></td>
-<td class="num" id="tM4"><?=np_num($tot['nppf_m4'])?></td><td class="num" id="tM3"><?=np_num($tot['nppf_m3'])?></td><td class="num" id="tM2"><?=np_num($tot['nppf_m2'])?></td><td class="num" id="tM1"><?=np_num($tot['nppf_m1'])?></td>
-<td class="num nppf-consolidated" id="tM4M1"><?=np_num($tot['nppf_m4']+$tot['nppf_m3']+$tot['nppf_m2']+$tot['nppf_m1'])?></td>
+<td class="num" id="tInsM4"><?=np_num($tot['ins_m4'])?></td><td class="num" id="tInsM3"><?=np_num($tot['ins_m3'])?></td><td class="num" id="tInsM2"><?=np_num($tot['ins_m2'])?></td>
+<td class="num nppf-consolidated" id="tInsM4M2"><?=np_num($tot['ins_m4']+$tot['ins_m3']+$tot['ins_m2'])?></td>
+<td class="num" id="tM4"><?=np_num($tot['nppf_m4'])?></td><td class="num" id="tM3"><?=np_num($tot['nppf_m3'])?></td><td class="num" id="tM2"><?=np_num($tot['nppf_m2'])?></td>
+<td class="num nppf-consolidated" id="tM4M2"><?=np_num($tot['nppf_m4']+$tot['nppf_m3']+$tot['nppf_m2'])?></td>
 <td class="center"><span class="nppf-pill <?=np_pct_class(np_rate($tot['nppf_m4'],$tot['ins_m4']))?>" id="tPctM4"><?=np_pct(np_rate($tot['nppf_m4'],$tot['ins_m4']))?></span></td>
 <td class="center"><span class="nppf-pill <?=np_pct_class(np_rate($tot['nppf_m3'],$tot['ins_m3']))?>" id="tPctM3"><?=np_pct(np_rate($tot['nppf_m3'],$tot['ins_m3']))?></span></td>
 <td class="center"><span class="nppf-pill <?=np_pct_class(np_rate($tot['nppf_m2'],$tot['ins_m2']))?>" id="tPctM2"><?=np_pct(np_rate($tot['nppf_m2'],$tot['ins_m2']))?></span></td>
+<td class="center nppf-consolidated"><span class="nppf-total-emphasis <?=np_pct_class(np_consolidated_rate_m4_m2($tot))?>" id="tPctM4M2" title="NPPF M4–M2 ÷ INS M4–M2 × 100"><?=np_pct(np_consolidated_rate_m4_m2($tot))?></span></td>
+<td class="num" id="tInsM1"><?=np_num($tot['ins_m1'])?></td><td class="num" id="tM1"><?=np_num($tot['nppf_m1'])?></td>
 <td class="center"><span class="nppf-pill <?=np_pct_class(np_rate($tot['nppf_m1'],$tot['ins_m1']))?>" id="tPctM1"><?=np_pct(np_rate($tot['nppf_m1'],$tot['ins_m1']))?></span></td>
-<td class="center nppf-consolidated"><span class="nppf-total-emphasis <?=np_pct_class(np_consolidated_rate($tot))?>" id="tPctM4M1" title="NPPF M4–M1 ÷ INS M4–M1 × 100"><?=np_pct(np_consolidated_rate($tot))?></span></td>
 <td class="num" id="tPre"><?=np_num($tot['prevent_m1'])?></td>
 <td class="center"><span class="nppf-pill <?=np_pct_class(np_rate($tot['prevent_m1'],$tot['ins_m1']))?>" id="tPctPre"><?=np_pct(np_rate($tot['prevent_m1'],$tot['ins_m1']))?></span></td></tr>
 </tbody></table></div></section>
@@ -1921,7 +1935,7 @@ body.page-ranking .table-wrap:has(>#nppfTable){
    const tbody=table.tBodies[0],total=document.getElementById('totalRow');
    const rows=()=>[...tbody.querySelectorAll('.data-row')];
    const n=(r,k)=>Number(r.getAttribute('data-'+k.replace(/_/g,'-')))||0;
-   let filter='ALL',sortKey='pct_m4_m1',dir='asc';
+   let filter='ALL',sortKey='pct_m4_m2',dir='asc';
    function num(x){return Math.round(x).toLocaleString('en-US')};
    function pct(a,b){return b>0?(100*a/b).toFixed(1)+'%':'—'};
    const money=c=>'$'+(c/100).toLocaleString('es-MX',{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -1940,11 +1954,11 @@ body.page-ranking .table-wrap:has(>#nppfTable){
      const set=(id,v)=>{const e=document.getElementById(id);if(e)e.textContent=v};
      for(let m=4;m>=1;m--){set('kpiInsM'+m,num(s['ins_m'+m]));set('kpiM'+m,num(s['nppf_m'+m]));set('kpiM'+m+'Pct',pct(s['nppf_m'+m],s['ins_m'+m]));
        set('tInsM'+m,num(s['ins_m'+m]));set('tM'+m,num(s['nppf_m'+m]));setPctBadge('tPctM'+m,s['nppf_m'+m],s['ins_m'+m]);}
-     const insM4M1=[4,3,2,1].reduce((sum,m)=>sum+s['ins_m'+m],0);
-     const nppfM4M1=[4,3,2,1].reduce((sum,m)=>sum+s['nppf_m'+m],0);
-      const combinedPct=insM4M1>0?100*nppfM4M1/insM4M1:null;
-     set('tInsM4M1',num(insM4M1));set('tM4M1',num(nppfM4M1));
-      const combinedBadge=document.getElementById('tPctM4M1');
+      const insM4M2=[4,3,2].reduce((sum,m)=>sum+s['ins_m'+m],0);
+      const nppfM4M2=[4,3,2].reduce((sum,m)=>sum+s['nppf_m'+m],0);
+      const combinedPct=insM4M2>0?100*nppfM4M2/insM4M2:null;
+      set('tInsM4M2',num(insM4M2));set('tM4M2',num(nppfM4M2));
+      const combinedBadge=document.getElementById('tPctM4M2');
       if(combinedBadge){
         combinedBadge.textContent=combinedPct===null?'—':combinedPct.toFixed(1)+'%';
         combinedBadge.className='nppf-total-emphasis '+status(combinedPct);
