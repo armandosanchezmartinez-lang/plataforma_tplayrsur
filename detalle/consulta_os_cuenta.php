@@ -1,6 +1,6 @@
 <?php
 declare(strict_types=1);
-/** Talia Pulso · Consulta pública OS / Cuenta · v1.0.36
+/** Talia Pulso · Consulta pública OS / Cuenta · v1.0.37
  *  Archivo independiente: no carga sesión, Pulso ni WordPress.
  */
 ini_set('display_errors', '0');
@@ -81,9 +81,15 @@ function tp_lookup_batch(array $identifiers, callable $search): array {
             $public['_folio'] = (string)($row[9] ?? '');
             $public['_fecha_cierre'] = (string)($row[10] ?? '');
             $public['_subcanal'] = (string)($row[12] ?? '');
+            $public['_os_from_records'] = !empty($row[13]);
             if (isset($seen[$key])) {
                 $existingIndex = $seen[$key];
-                if ($source === 'talia' && ($rows[$existingIndex]['_source'] ?? '') !== 'talia') {
+                // La relación OS -> cuenta de FieldCloud prevalece sobre una OS
+                // antigua de Salesforce, incluso al mezclar búsquedas por cuenta y OS.
+                $existingFromRecords = !empty($rows[$existingIndex]['_os_from_records']);
+                if (($public['_os_from_records'] && !$existingFromRecords)
+                    || ($public['_os_from_records'] === $existingFromRecords
+                        && $source === 'talia' && ($rows[$existingIndex]['_source'] ?? '') !== 'talia')) {
                     $rows[$existingIndex] = $public;
                 }
                 continue;
@@ -174,17 +180,48 @@ function tp_lookup_sales_table(mysqli $db, string $prefix): string {
     return $table;
 }
 
-function tp_lookup_search(mysqli $db, string $table, array $identifier, string $source = 'talia'): array {
+/** Una OS se localiza en los registros FieldCloud, no en la columna os de ventas.
+ * Pueden existir varios snapshots/estatus de la misma OS; agrupar por cuenta
+ * evita duplicarlos. Si la OS apunta a dos cuentas distintas, no atribuirla
+ * arbitrariamente a un vendedor/coach.
+ */
+function tp_lookup_os_account(mysqli $db, string $recordsTable, string $digits): array {
+    $prefixed = 'OS-' . $digits;
+    $sql = 'SELECT MIN(`os`), `account` FROM `' . $recordsTable . '`'
+        . " WHERE `os` IN (?, ?) AND `account` IS NOT NULL AND TRIM(`account`) <> ''"
+        . ' GROUP BY `account` LIMIT 2';
+    $stmt = $db->prepare($sql);
+    try {
+        $stmt->bind_param('ss', $digits, $prefixed);
+        $stmt->execute();
+        $stmt->bind_result($os, $account);
+        $links = [];
+        while ($stmt->fetch()) {
+            $links[] = ['os' => (string)$os, 'account' => (string)$account];
+        }
+        if (count($links) > 1) return ['status' => 'ambiguous'];
+        if (!$links) return ['status' => 'not_found'];
+        return ['status' => 'found'] + $links[0];
+    } finally { $stmt->close(); }
+}
+
+/** accountOnly mantiene la búsqueda de Talia estrictamente en id_cuenta_brm.
+ * La búsqueda directa de OS en ventas sólo se conserva para la base del sistema
+ * cuando no existe una relación OS/cuenta en FieldCloud.
+ */
+function tp_lookup_search(mysqli $db, string $table, array $identifier, string $source = 'talia', bool $accountOnly = false): array {
     $digits = $identifier['digits'];
     $prefixed = 'OS-' . $digits;
     // Exact equality on stored identifiers; do not cast to numbers or strip zeros.
-    $where = $identifier['osOnly'] ? '`os` IN (?, ?)' : '(`os` IN (?, ?) OR `id_cuenta_brm` = ?)';
+    $where = $accountOnly ? '`id_cuenta_brm` = ?'
+        : ($identifier['osOnly'] ? '`os` IN (?, ?)' : '(`os` IN (?, ?) OR `id_cuenta_brm` = ?)');
     $sql = 'SELECT `os`, `id_cuenta_brm`, `canal_venta`, `nombre_empleado`, `distrital`, `jefe_ventas`, `jefe_plaza`, `ciudad`, `id`, `folio_empleado`, `fecha_cierre`, `subcanal`'
         . ' FROM `' . $table . '` WHERE ' . $where
         . ' ORDER BY `fecha_cierre` DESC, `id` DESC LIMIT ' . (TP_LOOKUP_MAX_RESULTS + 1);
     $stmt = $db->prepare($sql);
     try {
-        if ($identifier['osOnly']) $stmt->bind_param('ss', $digits, $prefixed);
+        if ($accountOnly) $stmt->bind_param('s', $digits);
+        elseif ($identifier['osOnly']) $stmt->bind_param('ss', $digits, $prefixed);
         else $stmt->bind_param('sss', $digits, $prefixed, $digits);
         $stmt->execute();
         $stmt->bind_result($os, $account, $channel, $seller, $districtManager, $salesManager, $plazaManager, $city, $id, $folio, $closeDate, $subchannel);
@@ -196,6 +233,52 @@ function tp_lookup_search(mysqli $db, string $table, array $identifier, string $
         $truncated = count($rows) > TP_LOOKUP_MAX_RESULTS;
         return [array_slice($rows, 0, TP_LOOKUP_MAX_RESULTS), $truncated];
     } finally { $stmt->close(); }
+}
+
+/** Resolver la consulta manteniendo la prioridad Talia -> ventas del sistema. */
+function tp_lookup_resolve_identifier(mysqli $db, string $recordsTable, string $salesTable, mysqli $system, ?string &$systemSalesTable, array $identifier): array {
+    $link = tp_lookup_os_account($db, $recordsTable, $identifier['digits']);
+
+    if ($link['status'] === 'ambiguous') return [[], false];
+
+    if ($link['status'] === 'found') {
+        // Conservar la cuenta exacta de FieldCloud, incluyendo el cero inicial.
+        $accountIdentifier = ['digits' => $link['account'], 'osOnly' => false];
+        $sales = tp_lookup_search($db, $salesTable, $accountIdentifier, 'talia', true);
+        if (!$sales[0]) {
+            $systemSalesTable ??= tp_lookup_system_sales_table($system);
+            $sales = tp_lookup_search($system, $systemSalesTable, $accountIdentifier, 'sistema', true);
+            // Fuera de Pulso las cuentas se almacenan sin el cero inicial.
+            // Quitar sólo el cero añadido por Pulso, si no hubo match exacto.
+            if (!$sales[0] && substr($link['account'], 0, 1) === '0') {
+                $withoutLeadingZero = substr($link['account'], 1);
+                if ($withoutLeadingZero !== '') {
+                    $accountIdentifier['digits'] = $withoutLeadingZero;
+                    $sales = tp_lookup_search($system, $systemSalesTable, $accountIdentifier, 'sistema', true);
+                }
+            }
+        }
+        if (!$sales[0]) return [[], false];
+
+        // Una OS corresponde a una cuenta; si hay varias ventas de esa cuenta,
+        // tomar la más reciente (fecha_cierre, id), como en el orden habitual.
+        $sale = $sales[0][0];
+        // Identidad de la orden y cuenta: FieldCloud. Datos comerciales/HC: venta.
+        $sale[0] = $link['os'];
+        $sale[1] = $link['account'];
+        $sale[13] = true;
+        return [[$sale], false];
+    }
+
+    // Sin OS resuelta en FieldCloud: una entrada sin prefijo puede ser una cuenta.
+    if (!$identifier['osOnly']) {
+        $primary = tp_lookup_search($db, $salesTable, $identifier, 'talia', true);
+        if ($primary[0]) return $primary;
+    }
+
+    // Respaldo histórico existente: ventas del sistema por OS o cuenta.
+    $systemSalesTable ??= tp_lookup_system_sales_table($system);
+    return tp_lookup_search($system, $systemSalesTable, $identifier, 'sistema');
 }
 
 /** Validar estructura de ventas de la base del sistema antes de buscar en ella. */
@@ -580,12 +663,10 @@ if ($method === 'POST') {
                 $table = tp_lookup_sales_table($db, $prefix);
                 $system = tp_lookup_system_connection();
                 try {
+                    $recordsTable = $prefix . 'talia_pulso_records';
                     $systemSalesTable = null;
-                    $search = static function(array $identifier) use ($db, $table, $system, &$systemSalesTable): array {
-                        $primary = tp_lookup_search($db, $table, $identifier, 'talia');
-                        if ($primary[0]) return $primary;
-                        $systemSalesTable ??= tp_lookup_system_sales_table($system);
-                        return tp_lookup_search($system, $systemSalesTable, $identifier, 'sistema');
+                    $search = static function(array $identifier) use ($db, $recordsTable, $table, $system, &$systemSalesTable): array {
+                        return tp_lookup_resolve_identifier($db, $recordsTable, $table, $system, $systemSalesTable, $identifier);
                     };
                     [$rows, $missing, $truncated] = tp_lookup_batch($identifiers, $search);
                     if ($rows) $rows = tp_lookup_resolve_sales_hc($rows, $system);
