@@ -1,24 +1,29 @@
 <?php
 /**
- * TOTALXPEDIENT · MOTOR NPPF / REGLAS CANÓNICAS · v1.1.0 · 01-dic-2026
- * Ubicación: /plataforma/includes/motor_nppf.php
+ * TOTALXPEDIENT · MOTOR NPPF / REGLAS CANÓNICAS · v1.2.1 STAGING · 11-dic-2026
+ * Ubicación STAGING: /plataforma/includes/motor_nppf_STAGING.php
+ * Copia de prueba. No debe sobrescribir el motor de producción.
  *
  * ÚNICA FUENTE para fechas y clasificación de NPPF en Index y Ranking.
  * Se puede incluir desde dos contextos:
- *  1. index.php: require_once normal; ejecuta todo el motor de tarjetas NPPF.
- *  2. ranking_nppf.php: define('TX_NPPF_SOLO_REGLAS', true) antes del
+ *  1. index_STAGING.php: require_once normal; ejecuta el motor de tarjetas NPPF.
+ *  2. ranking_nppf_STAGING.php: define('TX_NPPF_SOLO_REGLAS', true) antes del
  *     require_once; solamente declara las funciones canónicas, SIN consultas,
  *     SIN efectos secundarios sobre $conexion, el HC o los indicadores Index.
  *
  * Fecha operativa: AYER, zona America/Merida (no fecha de importación NPPF).
  * Ciclo 01: instalado día 01 -> corte M1 último día del mes de instalación;
  *           fin precio de lista 05 del mes siguiente.
- * Ciclo 28: instalado día 28 al último día -> corte M1 día 28 mes siguiente;
- *           fin precio de lista 03 del SEGUNDO mes posterior.
- * Ordinario (02-27): corte M1 mismo día del mes siguiente; precio de lista
- *                    hasta corte M1 + 5 días (ajuste de meses cortos).
+ * Ciclo 28: instalado día 28 al último día -> corte M1 día 27 mes siguiente;
+ *           fin precio de lista corte + 5 días calendario.
+ * Ordinario (02-27): corte M1 día (instalación - 1) del mes siguiente;
+ *                    fin precio lista = corte M1 + 5 días calendario.
+ * Clasificación M1 usa fecha HOY (America/Merida) vs FIN PRECIO LISTA:
+ * PREVENTIVO si hoy < fin; M1 en fin o después. La fecha operativa AYER
+ * sigue usándose SOLO para navegación / selección de cosechas.
  * Solo M1 puede ser PREVENTIVO; M2/M3/M4 representan primera factura
  * todavía impagada. Reversos se incluyen conforme a la fuente.
+ * Días vs vencimiento = HOY - fin precio lista; cálculo canónico reutilizable.
  * Porcentajes = cuentas NPPF confirmadas / instalaciones de su cohorte;
  * PREVENTIVO excluido del porcentaje confirmado. HC continúa siendo su motor
  * de certificación jerárquica, sin modificaciones ni escrituras a tablas.
@@ -26,7 +31,7 @@
 
 if (!class_exists('NppfReglasCanonicas', false)) {
 final class NppfReglasCanonicas {
-    public const VERSION = '1.1.0';
+    public const VERSION = '1.2.1';
     private const ZONA = 'America/Merida';
 
     private static function fecha(string $date): DateTimeImmutable {
@@ -45,6 +50,13 @@ final class NppfReglasCanonicas {
         return $hoy->modify('-1 day')->format('Y-m-d');
     }
 
+    /** Fecha civil de evaluación de NPPF, independiente de la fecha operativa de navegación. */
+    public static function fechaEvaluacionNppf(?string $fechaHoy = null): string {
+        return $fechaHoy === null
+            ? (new DateTimeImmutable('today', new DateTimeZone(self::ZONA)))->format('Y-m-d')
+            : self::fecha($fechaHoy)->format('Y-m-d');
+    }
+
     /** Desplaza meses preservando el día, sin desbordar febrero ni meses cortos. */
     public static function desplazarMeses(string $date, int $monthsBack): string {
         $d = self::fecha($date);
@@ -57,31 +69,24 @@ final class NppfReglasCanonicas {
         return $first->setDate($year, $month, $day)->format('Y-m-d');
     }
 
-    /** Dos hitos distintos: corte M1 vs fin del precio de lista. */
+    /** Corte mensual M1 y fin de precio de lista: cinco días calendario después. */
     public static function primeraFactura(string $fechaInstalacion): array {
         $d = self::fecha($fechaInstalacion);
         $day = (int)$d->format('j');
         $next = $d->modify('first day of next month');
 
         if ($day === 1) {
-            return [
-                'ciclo' => '01',
-                'corte_m1' => $d->format('Y-m-t'),
-                'fin_precio_lista' => $next->format('Y-m-05'),
-            ];
+            $cycle = '01';
+            $cut = $d->modify('last day of this month');
+        } elseif ($day >= 28) {
+            $cycle = '28';
+            $cut = $next->setDate((int)$next->format('Y'), (int)$next->format('n'), 27);
+        } else {
+            $cycle = 'ORDINARIO';
+            $cut = $next->setDate((int)$next->format('Y'), (int)$next->format('n'), $day - 1);
         }
-        if ($day >= 28) {
-            return [
-                'ciclo' => '28',
-                'corte_m1' => $next->format('Y-m-28'),
-                'fin_precio_lista' => $next->modify('first day of next month')->format('Y-m-03'),
-            ];
-        }
-
-        $clamped = min($day, (int)$next->format('t'));
-        $cut = $next->setDate((int)$next->format('Y'), (int)$next->format('m'), $clamped);
         return [
-            'ciclo' => 'ORDINARIO',
+            'ciclo' => $cycle,
             'corte_m1' => $cut->format('Y-m-d'),
             'fin_precio_lista' => $cut->modify('+5 days')->format('Y-m-d'),
         ];
@@ -95,14 +100,26 @@ final class NppfReglasCanonicas {
         return self::primeraFactura($fechaInstalacion)['fin_precio_lista'];
     }
 
-    /** Sólo la cosecha M1 puede ser preventiva; ya vencida pasa a NPPF M1. */
+    /**
+     * Días calendario contra el fin de precio de lista (regla COMERCIAL).
+     * Negativo: faltan días para vencer; cero: vence hoy; positivo: vencido.
+     * Fecha de evaluación = HOY (America/Merida), no fecha operativa AYER.
+     * La fecha de instalación es la única entrada para derivar el vencimiento.
+     */
+    public static function diasVsFinPrecioLista(string $fechaInstalacion, string $fechaEvaluacion): int {
+        $fin = self::fecha(self::finPrecioLista($fechaInstalacion));
+        $hoy = self::fecha($fechaEvaluacion);
+        return (int)$fin->diff($hoy)->format('%r%a');
+    }
+
+    /** Sólo M1 preventiva si HOY es anterior a fin precio lista; al vencer pasa a M1. */
     public static function clasificar(string $fechaInstalacion, string $fechaEvaluacion, string $cohorte): string {
         $cohorte = strtolower(trim($cohorte));
         if (!in_array($cohorte, ['m1', 'm2', 'm3', 'm4'], true)) {
             throw new InvalidArgumentException('Cosecha NPPF desconocida: '.$cohorte);
         }
         self::fecha($fechaEvaluacion);
-        if ($cohorte === 'm1' && $fechaEvaluacion < self::corteM1($fechaInstalacion)) {
+        if ($cohorte === 'm1' && $fechaEvaluacion < self::finPrecioLista($fechaInstalacion)) {
             return 'PREVENTIVO M1';
         }
         return strtoupper($cohorte);
@@ -130,7 +147,7 @@ if (defined('TX_NPPF_SOLO_REGLAS') && TX_NPPF_SOLO_REGLAS === true) {
  * Requiere $conexion, $periodo, fechas Dashboard y variables de alcance del INDEX.
  * NO modifica motor_hc ni tablas NPPF. El universo se rotula según su fuente.
  */
-$tx360 = ['ok'=>false,'error'=>null,'cut'=>null,'eval'=>NppfReglasCanonicas::fechaOperativa(),
+$tx360 = ['ok'=>false,'error'=>null,'cut'=>null,'eval'=>NppfReglasCanonicas::fechaEvaluacionNppf(), 'operational_cut'=>NppfReglasCanonicas::fechaOperativa(),
     'groups'=>['older'=>[],'m1'=>[]], 'cohortGroups'=>[], 'cohortTotals'=>[],'trend'=>[],'packages'=>['older'=>[],'m1'=>[],'prevent'=>[]],'cohortLabels'=>[],
     'universe'=>'','totals'=>[],'m1_month'=>null,'speeds'=>[],
     'clusters'=>['top'=>[],'bottom'=>[],'all'=>[],'byCohort'=>[],'total'=>0,'source'=>null,'error'=>null,'unclassified_ins'=>0]];
@@ -236,15 +253,15 @@ try {
 
 
     // Index puede mostrar un período calendario que aún no llegó a día vencido.
-    // Solo el BLOQUE NPPF se limita a la fecha operativa canónica; el resto del
+    // Solo el BLOQUE NPPF se limita a la fecha operativa AYER para cosechas; el resto del
     // Dashboard (ventas, HC, penetración, metas, etc.) mantiene sus fechas.
     $refStart=$periodo==='semanal' ? $tx_semana_lunes->format('Y-m-d') : sprintf('%04d-%02d-01',$anio_query,$mes_actual);
     if ($periodo==='semanal') {
-        $weekMax=(new DateTimeImmutable($tx360['eval']))->modify('monday this week')->format('Y-m-d');
+        $weekMax=(new DateTimeImmutable($tx360['operational_cut']))->modify('monday this week')->format('Y-m-d');
         if ($refStart>$weekMax) $refStart=$weekMax;
-        $refEnd=min((new DateTimeImmutable($refStart))->modify('+6 days')->format('Y-m-d'),$tx360['eval']);
+        $refEnd=min((new DateTimeImmutable($refStart))->modify('+6 days')->format('Y-m-d'),$tx360['operational_cut']);
     } else {
-        $monthMax=substr($tx360['eval'],0,7).'-01';
+        $monthMax=substr($tx360['operational_cut'],0,7).'-01';
         if ($refStart>$monthMax) $refStart=$monthMax;
         // Comparativo mensual: cosechas mensuales completas (igual que Ranking).
         $refEnd=(new DateTimeImmutable($refStart))->format('Y-m-t');
@@ -261,9 +278,9 @@ try {
         // Igual que Ranking: días ISO elegidos, desplazamiento por día calendario exacto.
         $days=$tx_dashboard_dias_iso ?: range(1,7);
         // Si la semana está en curso, los días futuros no generan cosechas.
-        $cutWeek=(new DateTimeImmutable($tx360['eval']))->modify('monday this week')->format('Y-m-d');
+        $cutWeek=(new DateTimeImmutable($tx360['operational_cut']))->modify('monday this week')->format('Y-m-d');
         if ($refStart===$cutWeek) {
-            $maxIso=(int)(new DateTimeImmutable($tx360['eval']))->format('N');
+            $maxIso=(int)(new DateTimeImmutable($tx360['operational_cut']))->format('N');
             $days=array_values(array_filter($days,static fn($day)=>(int)$day<=$maxIso));
             if (!$days) $days=range(1,$maxIso);
         }
